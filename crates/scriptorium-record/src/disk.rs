@@ -313,3 +313,46 @@ mod tests {
         Disk.remove(file, &from).expect("remove");
     }
 }
+
+#[cfg(all(test, windows, not(loom)))]
+mod windows_tests {
+    //! Windows renames the open file through its handle, so these check that
+    //! path on a real disk.
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("scriptorium-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn renaming_never_replaces() {
+        let from = temp("from");
+        let to = temp("to");
+        fs::write(&to, b"keep").expect("write");
+        let mut file = Disk.create(&from).expect("create");
+        match Disk.publish(&mut file, &from, &to) {
+            Err(e) => assert_eq!(e.kind(), ErrorKind::AlreadyExists),
+            Ok(()) => panic!("replaced a file"),
+        }
+        assert_eq!(fs::read(&to).expect("read"), b"keep");
+        assert!(from.exists(), "the open file kept its name");
+        fs::remove_file(&to).expect("remove");
+        Disk.remove(file, &from).expect("remove");
+    }
+
+    #[test]
+    fn an_open_file_is_renamed_and_keeps_its_writes() {
+        let from = temp("open-from");
+        let to = temp("open-to");
+        let mut file = Disk.create(&from).expect("create");
+        assert_eq!(file.write_at(0, b"take").expect("write"), 4);
+        // While it is open, nobody else may write to it.
+        let other = fs::OpenOptions::new().write(true).open(&from);
+        assert!(place::is_in_use(&other.expect_err("a second writer")));
+        Disk.publish(&mut file, &from, &to).expect("publish");
+        assert!(!from.exists() && to.exists());
+        assert_eq!(file.write_at(4, b" more").expect("write"), 5);
+        Disk.remove(file, &to).expect("remove");
+        assert!(!to.exists());
+    }
+}
