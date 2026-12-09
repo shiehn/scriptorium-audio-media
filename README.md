@@ -11,43 +11,59 @@ applications and DAWs.
 
 **Documentation:** [signalsandsorcery.com/components/scriptorium-audio-media](https://signalsandsorcery.com/components/scriptorium-audio-media/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
-## Decode a file
+## Start
 
-```toml
-[dependencies]
-scriptorium-codec = { git = "https://github.com/shiehn/scriptorium-audio-media" }
+You need [Rust](https://rustup.rs) 1.99.1 or later. On a new Linux machine, also install a C linker (`sudo apt install
+build-essential` on Ubuntu). Then, in your project's folder (`cargo new my-app` makes one):
+
+```sh
+cargo add scriptorium-codec --git https://github.com/shiehn/scriptorium-audio-media
 ```
 
-```rust,no_run
-let bytes = std::fs::read("kick.wav")?;
-let sound = scriptorium_codec::decode(&bytes, 2)?; // keep at most 2 channels
-println!("{} Hz, {} frames", sound.header.format.sample_rate, sound.frames);
-let left: &[f32] = sound.channel(0);
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
-From a clone, `cargo run -p scriptorium-codec --example wav_info -- song.wav` describes a file.
-
-`scriptorium-codec` works on bytes and samples. It opens no files and starts no threads, so it also works in a web page.
-It has no dependencies and no unsafe code. For files too large for memory, use `parse_header` with `DataDecoder`.
+Each example below is a whole `src/main.rs`.
 
 ## Write a WAV file
 
-```rust
-use scriptorium_codec::{SampleFormat, decode, encode_wav};
+```rust,no_run
+use scriptorium_codec::{SampleFormat, encode_wav};
+use std::error::Error;
 
-let left = [0.0_f32, 0.5, -0.5];
-let right = [0.25_f32, 0.0, 1.0];
-let file = encode_wav(&[left, right], 48_000, SampleFormat::I24)?; // bytes, ready to save
-
-assert_eq!(decode(&file, 2)?.channel(0), left);
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn Error>> {
+    // One second of a 440 Hz tone, the same on both sides.
+    let tone: Vec<f32> = (0..48_000)
+        .map(|n| 0.5 * (n as f32 * 440.0 / 48_000.0 * std::f32::consts::TAU).sin())
+        .collect();
+    let file = encode_wav(&[&tone, &tone], 48_000, SampleFormat::I24)?;
+    std::fs::write("tone.wav", file)?;
+    Ok(())
+}
 ```
 
 - **8, 16 and 24-bit, or 32-bit float,** with 1 to 8 channels. Whole numbers are rounded to the nearest value, without dither.
 - **Recordings:** `WavStream` writes a file whose length isn't known yet. Its header can be updated as you go, so a crash
   loses little.
 - **Over 4 GB,** the file becomes RF64 by itself. The sound already written never moves.
+
+## Read it back
+
+```rust,no_run
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let bytes = std::fs::read("tone.wav")?;
+    let sound = scriptorium_codec::decode(&bytes, 2)?; // keep at most 2 channels
+
+    let left: &[f32] = sound.channel(0);
+    let peak = left.iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    println!("{} Hz, {} frames, peak {peak:.2}", sound.header.format.sample_rate, sound.frames);
+    Ok(())
+}
+```
+
+From a clone, `cargo run -p scriptorium-codec --example wav_info -- song.wav` describes any WAV or AIFF file you have.
+
+`scriptorium-codec` works on bytes and samples. It opens no files and starts no threads, so it also works in a web page.
+It has no dependencies and no unsafe code. For files too large for memory, use `parse_header` with `DataDecoder`.
 
 ## What it reads
 
