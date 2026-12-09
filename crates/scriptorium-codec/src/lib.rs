@@ -835,8 +835,116 @@ fn convert_lane<const N: usize>(
     non_finite
 }
 
+/// Converts one sample from each `F`-byte frame. `to_fixed` returns it left-justified in 32 bits.
+#[inline(always)]
+fn convert_fixed<const F: usize>(src: &[u8], out: &mut [f32], to_fixed: impl Fn(&[u8; F]) -> u32) {
+    for (slot, frame) in out.iter_mut().zip(src.as_chunks::<F>().0) {
+        *slot = fixed(to_fixed(frame).cast_signed());
+    }
+}
+
+/// Two little-endian 24-bit samples, left-justified. Each comes from one 4-byte load inside the pair.
+#[inline(always)]
+fn pair_le24(pair: &[u8; 6]) -> (u32, u32) {
+    let first = u32::from_le_bytes(take(pair, 0)) << 8;
+    let second = u32::from_le_bytes(take(pair, 2)) & 0xffff_ff00;
+    (first, second)
+}
+
+/// The big-endian `pair_le24`.
+#[inline(always)]
+fn pair_be24(pair: &[u8; 6]) -> (u32, u32) {
+    let first = u32::from_be_bytes(take(pair, 0)) & 0xffff_ff00;
+    // The same as a big-endian load shifted left by 8, but without a 32-bit byte swap.
+    let w = u32::from_le_bytes(take(pair, 2));
+    let second = ((w & 0xff00) << 16) | (w & 0x00ff_0000) | ((w >> 24) << 8);
+    (first, second)
+}
+
+/// Converts 24-bit mono two samples at a time, because a 4-byte load doesn't fit in one 3-byte frame.
+#[inline(always)]
+fn convert_mono_24(src: &[u8], out: &mut [f32], to_pair: impl Fn(&[u8; 6]) -> (u32, u32)) {
+    let slot_pairs = out.as_chunks_mut::<2>().0;
+    for (slots, pair) in slot_pairs.iter_mut().zip(src.as_chunks::<6>().0) {
+        let (first, second) = to_pair(pair);
+        slots[0] = fixed(first.cast_signed());
+        slots[1] = fixed(second.cast_signed());
+    }
+    // At most one sample is left. Zeros fill the rest of its pair.
+    let done = (out.len() / 2).min(src.len() / 6) * 2;
+    if let (Some(slot), Some(&[a, b, c])) = (out.get_mut(done), src[done * 3..].first_chunk::<3>())
+    {
+        *slot = fixed(to_pair(&[a, b, c, 0, 0, 0]).0.cast_signed());
+    }
+}
+
+/// Converts one channel of whole-number mono or stereo. Returns false, with `out` untouched, for anything else.
+///
+/// Each arm has its own loop with a fixed frame size, so its speed doesn't rest on the compiler specialising
+/// `convert_lane`. These samples are always finite.
+fn convert_whole(format: &Format, src: &[u8], channel: usize, out: &mut [f32]) -> bool {
+    use Encoding::{I8, I16, I24, I32, U8};
+    use Endian::{Big, Little};
+
+    // Flipping the top bit turns offset binary into two's complement.
+    let flip: u32 = if format.encoding == U8 { 1 << 31 } else { 0 };
+    // Swapping 16 bits at a time is much cheaper than 32 on plain SSE2.
+    let swapped = |half: u32| u32::from((half as u16).swap_bytes()) << 16;
+
+    match (format.encoding, format.endian, format.channels, channel) {
+        (U8 | I8, _, 1, 0) => convert_fixed(src, out, |&[b]: &[u8; 1]| (u32::from(b) << 24) ^ flip),
+        (U8 | I8, _, 2, 0) => convert_fixed(src, out, |f: &[u8; 2]| {
+            (u32::from(u16::from_le_bytes(*f)) << 24) ^ flip
+        }),
+        (U8 | I8, _, 2, 1) => convert_fixed(src, out, |f: &[u8; 2]| {
+            ((u32::from(u16::from_le_bytes(*f)) & 0xff00) << 16) ^ flip
+        }),
+
+        (I16, Little, 1, 0) => convert_fixed(src, out, |f: &[u8; 2]| {
+            u32::from(u16::from_le_bytes(*f)) << 16
+        }),
+        (I16, Little, 2, 0) => convert_fixed(src, out, |f: &[u8; 4]| u32::from_le_bytes(*f) << 16),
+        (I16, Little, 2, 1) => {
+            convert_fixed(src, out, |f: &[u8; 4]| u32::from_le_bytes(*f) & 0xffff_0000)
+        }
+        (I16, Big, 1, 0) => convert_fixed(src, out, |f: &[u8; 2]| {
+            u32::from(u16::from_be_bytes(*f)) << 16
+        }),
+        (I16, Big, 2, 0) => convert_fixed(src, out, |f: &[u8; 4]| swapped(u32::from_le_bytes(*f))),
+        (I16, Big, 2, 1) => convert_fixed(src, out, |f: &[u8; 4]| {
+            swapped(u32::from_le_bytes(*f) >> 16)
+        }),
+
+        (I24, Little, 1, 0) => convert_mono_24(src, out, pair_le24),
+        (I24, Little, 2, 0) => convert_fixed(src, out, |f: &[u8; 6]| pair_le24(f).0),
+        (I24, Little, 2, 1) => convert_fixed(src, out, |f: &[u8; 6]| pair_le24(f).1),
+        (I24, Big, 1, 0) => convert_mono_24(src, out, pair_be24),
+        (I24, Big, 2, 0) => convert_fixed(src, out, |f: &[u8; 6]| pair_be24(f).0),
+        (I24, Big, 2, 1) => convert_fixed(src, out, |f: &[u8; 6]| pair_be24(f).1),
+
+        (I32, Little, 1, 0) => convert_fixed(src, out, |f: &[u8; 4]| u32::from_le_bytes(*f)),
+        (I32, Little, 2, 0) => convert_fixed(src, out, |f: &[u8; 8]| u64::from_le_bytes(*f) as u32),
+        (I32, Little, 2, 1) => convert_fixed(src, out, |f: &[u8; 8]| {
+            (u64::from_le_bytes(*f) >> 32) as u32
+        }),
+        (I32, Big, 1, 0) => convert_fixed(src, out, |f: &[u8; 4]| u32::from_be_bytes(*f)),
+        (I32, Big, 2, 0) => convert_fixed(src, out, |f: &[u8; 8]| {
+            (u64::from_le_bytes(*f) as u32).swap_bytes()
+        }),
+        (I32, Big, 2, 1) => convert_fixed(src, out, |f: &[u8; 8]| {
+            ((u64::from_le_bytes(*f) >> 32) as u32).swap_bytes()
+        }),
+
+        _ => return false,
+    }
+    true
+}
+
 /// Converts one channel of the whole frames in `src`. `channel` must be below the format's channels.
 fn convert_channel(format: &Format, src: &[u8], channel: usize, out: &mut [f32]) -> u64 {
+    if convert_whole(format, src, channel, out) {
+        return 0;
+    }
     let stride = format.frame_bytes();
     let at = channel * format.encoding.bytes();
     let endian = format.endian;
@@ -1056,6 +1164,258 @@ pub fn decode(bytes: &[u8], keep: usize) -> Result<Decoded, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL_ENCODINGS: [Encoding; 7] = [
+        Encoding::U8,
+        Encoding::I8,
+        Encoding::I16,
+        Encoding::I24,
+        Encoding::I32,
+        Encoding::F32,
+        Encoding::F64,
+    ];
+
+    fn pcm_format(encoding: Encoding, endian: Endian, channels: u16) -> Format {
+        Format {
+            container: Container::Wav,
+            encoding,
+            endian,
+            channels,
+            sample_rate: 48_000.0,
+            valid_bits: (encoding.bytes() * 8) as u16,
+        }
+    }
+
+    /// Repeatable noise, rich in extreme byte values. Every third float sample is a special value.
+    fn pcm_noise(format: &Format, len: usize) -> Vec<u8> {
+        const EDGES: [u8; 4] = [0x00, 0x7f, 0x80, 0xff];
+        const SPECIALS: [f64; 7] = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            1e300,
+            1e-40,
+            f32::MAX as f64,
+        ];
+        let mut state = 0x9e37_79b9_u32;
+        let mut src: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let [a, b, c, _] = state.to_le_bytes();
+                if a & 1 == 0 {
+                    b
+                } else {
+                    EDGES[usize::from(c & 3)]
+                }
+            })
+            .collect();
+        let samples = src.chunks_exact_mut(format.encoding.bytes()).step_by(3);
+        for (sample, special) in samples.zip(SPECIALS.into_iter().cycle()) {
+            match format.encoding {
+                Encoding::F32 => sample.copy_from_slice(&(special as f32).to_le_bytes()),
+                Encoding::F64 => sample.copy_from_slice(&special.to_le_bytes()),
+                _ => continue,
+            }
+            if format.endian == Endian::Big {
+                sample.reverse();
+            }
+        }
+        src
+    }
+
+    fn plain_sample(format: &Format, raw: &[u8]) -> f32 {
+        // The sample in little-endian order, in the last bytes of `le`.
+        let mut le = [0_u8; 8];
+        let start = 8 - raw.len();
+        le[start..].copy_from_slice(raw);
+        if format.endian == Endian::Big {
+            le[start..].reverse();
+        }
+        let top = [le[4], le[5], le[6], le[7]];
+        match format.encoding {
+            Encoding::U8 => (f32::from(raw[0]) - 128.0) / 128.0,
+            Encoding::I8 | Encoding::I16 | Encoding::I24 | Encoding::I32 => {
+                i32::from_le_bytes(top) as f32 / 2_147_483_648.0
+            }
+            Encoding::F32 => f32::from_le_bytes(top),
+            Encoding::F64 => f64::from_le_bytes(le) as f32,
+        }
+    }
+
+    fn plain_decode(format: &Format, src: &[u8], outs: &mut [Vec<f32>]) -> u64 {
+        let bytes = format.encoding.bytes();
+        let channels = usize::from(format.channels);
+        let frames = src.len() / (bytes * channels);
+        let mut non_finite = 0;
+        for (channel, out) in outs.iter_mut().enumerate().take(channels) {
+            for (frame, slot) in out.iter_mut().enumerate().take(frames) {
+                let at = (frame * channels + channel) * bytes;
+                let value = plain_sample(format, &src[at..at + bytes]);
+                if value.is_finite() {
+                    *slot = value;
+                } else {
+                    *slot = 0.0;
+                    non_finite += 1;
+                }
+            }
+        }
+        non_finite
+    }
+
+    /// Decodes into outputs of these lengths both ways, and compares every bit, untouched slots included.
+    fn assert_matches_plain(format: &Format, src: &[u8], lengths: &[usize]) {
+        let mut want: Vec<Vec<f32>> = lengths.iter().map(|&n| vec![9.0; n]).collect();
+        let mut got = want.clone();
+        let want_count = plain_decode(format, src, &mut want);
+        let mut outs: Vec<&mut [f32]> = got.iter_mut().map(Vec::as_mut_slice).collect();
+        let got_count = decode_frames(format, src, &mut outs);
+
+        let context = format!("{format:?}, {} bytes, outputs {lengths:?}", src.len());
+        assert_eq!(got_count, want_count, "non-finite count: {context}");
+        for (channel, (got, want)) in got.iter().zip(&want).enumerate() {
+            let same = got
+                .iter()
+                .zip(want)
+                .all(|(g, w)| g.to_bits() == w.to_bits());
+            assert!(same, "channel {channel}: {context}");
+        }
+    }
+
+    #[test]
+    fn decode_matches_plain_version() {
+        for encoding in ALL_ENCODINGS {
+            for endian in [Endian::Little, Endian::Big] {
+                for channels in 1..=8_u16 {
+                    let format = pcm_format(encoding, endian, channels);
+                    let frame_bytes = format.frame_bytes();
+                    let channels = usize::from(channels);
+                    for frames in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 34, 67] {
+                        for partial in [0, frame_bytes - 1] {
+                            let src = pcm_noise(&format, frames * frame_bytes + partial);
+                            for outputs in [0, 1, channels - 1, channels, channels + 2] {
+                                let even = vec![frames; outputs];
+                                assert_matches_plain(&format, &src, &even);
+                                let uneven: Vec<usize> = (0..outputs)
+                                    .map(|i| [frames, frames + 3, frames / 2, 0][(i + frames) % 4])
+                                    .collect();
+                                assert_matches_plain(&format, &src, &uneven);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every source length in bytes against every output length, up to 9 frames of mono and stereo.
+    #[test]
+    fn decode_matches_plain_at_every_short_length() {
+        for encoding in ALL_ENCODINGS {
+            for endian in [Endian::Little, Endian::Big] {
+                for channels in [1, 2] {
+                    let format = pcm_format(encoding, endian, channels);
+                    let src = pcm_noise(&format, 9 * format.frame_bytes());
+                    for len in 0..=src.len() {
+                        for slots in 0..=9 {
+                            assert_matches_plain(&format, &src[..len], &[slots, 9 - slots]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_16_bit_is_exact_for_every_value() {
+        for endian in [Endian::Little, Endian::Big] {
+            // Each value is followed by its complement, so a mix-up of neighbours shows.
+            let src: Vec<u8> = (0..=u16::MAX)
+                .flat_map(|v| [v, !v])
+                .flat_map(|v| match endian {
+                    Endian::Little => v.to_le_bytes(),
+                    Endian::Big => v.to_be_bytes(),
+                })
+                .collect();
+            assert_matches_plain(&pcm_format(Encoding::I16, endian, 1), &src, &[131_072]);
+            assert_matches_plain(
+                &pcm_format(Encoding::I16, endian, 2),
+                &src,
+                &[65_536, 65_536],
+            );
+        }
+    }
+
+    #[test]
+    fn decode_accepts_the_most_channels() {
+        for encoding in ALL_ENCODINGS {
+            for endian in [Endian::Little, Endian::Big] {
+                let format = pcm_format(encoding, endian, u16::MAX);
+                let src = pcm_noise(&format, format.frame_bytes() * 2 + 1);
+                assert_matches_plain(&format, &src, &[2, 3, 1]);
+                assert_matches_plain(&format, &src[..5], &[2, 3, 1]);
+
+                let last = usize::from(u16::MAX) - 1;
+                let at = last * encoding.bytes();
+                let value = plain_sample(&format, &src[at..at + encoding.bytes()]);
+                let want = if value.is_finite() { value } else { 0.0 };
+                let mut out = [9.0_f32];
+                let count = convert_channel(&format, &src, last, &mut out);
+                assert_eq!(out[0].to_bits(), want.to_bits());
+                assert_eq!(count, u64::from(!value.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "prints timings: run in release with --ignored --nocapture"]
+    fn decode_speed() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let print_speed = |encoding: Encoding, endian: Endian, channels: u16| {
+            let format = pcm_format(encoding, endian, channels);
+            for frames in [64_usize, 128, 512] {
+                // As floats, these bytes are all small and finite.
+                let src = vec![0x3c_u8; frames * format.frame_bytes()];
+                let mut planes = vec![vec![0.0_f32; frames]; usize::from(channels)];
+                let mut outs: Vec<&mut [f32]> = planes.iter_mut().map(Vec::as_mut_slice).collect();
+                let rounds = 4_000_000 / frames;
+                let mut best = f64::INFINITY;
+                for _ in 0..7 {
+                    let start = Instant::now();
+                    for _ in 0..rounds {
+                        black_box(decode_frames(
+                            black_box(&format),
+                            black_box(&src),
+                            black_box(&mut outs[..]),
+                        ));
+                    }
+                    let ns = start.elapsed().as_secs_f64() * 1e9;
+                    best = best.min(ns / (rounds * frames) as f64);
+                }
+                println!(
+                    "{encoding:?} {endian:?} {channels} ch, {frames:3} frames: {best:.2} ns/frame"
+                );
+            }
+        };
+
+        for channels in [1, 2] {
+            print_speed(Encoding::U8, Endian::Little, channels);
+        }
+        for encoding in [Encoding::I16, Encoding::I24, Encoding::I32, Encoding::F32] {
+            for endian in [Endian::Little, Endian::Big] {
+                for channels in [1, 2] {
+                    print_speed(encoding, endian, channels);
+                }
+            }
+        }
+        for endian in [Endian::Little, Endian::Big] {
+            print_speed(Encoding::I16, endian, 6);
+        }
+    }
 
     const RATE_44100: [u8; 10] = [0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0];
 
