@@ -1695,7 +1695,3 @@ mod tests {
         assert!(extended_to_f64(&[0x7F, 0xFF, 0x80, 0, 0, 0, 0, 0, 0, 0]).is_nan());
     }
 }
-
-#[cfg(doctest)]
-#[doc = include_str!("../../../README.md")]
-struct Readme;

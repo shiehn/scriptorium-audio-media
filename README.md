@@ -2,12 +2,12 @@
 
 # Scriptorium
 
-**Audio files in and out: reads WAV and AIFF, writes WAV.**
+**Audio files in and out, and a shared store for sounds in memory.**
 
 Scriptorium is part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio
 applications and DAWs.
 
-**Status: early. Reading WAV and AIFF and writing WAV work. Everything else is planned.** It is not on crates.io, and the interface may change.
+**Status: early. Reading WAV and AIFF, writing WAV and the sample store work. Everything else is planned.** It is not on crates.io, and the interface may change.
 
 **Documentation:** [signalsandsorcery.com/components/scriptorium-audio-media](https://signalsandsorcery.com/components/scriptorium-audio-media/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -65,6 +65,41 @@ From a clone, `cargo run -p scriptorium-codec --example wav_info -- song.wav` de
 `scriptorium-codec` works on bytes and samples. It opens no files and starts no threads, so it also works in a web page.
 It has no dependencies and no unsafe code. For files too large for memory, use `parse_header` with `DataDecoder`.
 
+## Share sounds in memory
+
+`scriptorium-store` keeps decoded sounds, so that many voices can play one copy.
+
+```sh
+cargo add scriptorium-store --git https://github.com/shiehn/scriptorium-audio-media
+```
+
+```rust,no_run
+use scriptorium_store::Store;
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let store = Store::new(Some(64 * 1024 * 1024)); // at most 64 MB of samples
+
+    // Reads and decodes the file only if it is not in the store yet.
+    let tone = store.get_or_decode(&"tone", 2, || std::fs::read("tone.wav"))?;
+    let same = store.get(&"tone").ok_or("not stored")?;
+
+    println!("{} frames, {} sound stored", tone.frames(), store.stats().sounds);
+    drop((tone, same)); // allowed on the audio thread
+    Ok(())
+}
+```
+
+- **Safe on the audio thread.** A handle can be read, cloned and dropped there. It never allocates, locks or frees memory, even
+  when it is the last one or the store is already gone. The store frees the memory later, on an ordinary thread.
+- **A memory limit.** When a new sound does not fit, sounds that nobody holds are dropped, least recently used first. A sound in
+  use is never dropped.
+- **Loaded once.** If several threads want the same missing sound, one loads it and the others wait.
+- **No unsafe code.** The hand-over between threads is checked with [loom](https://github.com/tokio-rs/loom) and Miri.
+
+A program that only calls `get` should also call `collect` now and then. A plug-in should call `collect_orphans()` before it
+unloads.
+
 ## What it reads
 
 | File | Samples |
@@ -95,9 +130,11 @@ It has no dependencies and no unsafe code. For files too large for memory, use `
 | Read | 0.2 | 0.5 | 2.0 |
 | Write | 1.2 | 2.5 | 0.4 |
 
+In the sample store, cloning and dropping a handle takes 12 ns, and getting a stored sound and dropping it 50 to 110 ns.
+
 ## Planned
 
-A shared sample store, streaming from disk and crash-safe recording to files. No dates yet.
+Streaming from disk and crash-safe recording to files. No dates yet.
 
 ## The Signals & Sorcery components
 
@@ -114,7 +151,7 @@ replaced by another crate or by your own code.
 | [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/shiehn/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters | Planned |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/shiehn/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph | Planned |
 | [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, such as gain, pan, meters, a compressor and a limiter | Early: those five work |
-| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Early: reads WAV and AIFF, writes WAV |
+| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Early: WAV and AIFF files, and a sample store |
 | [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/shiehn/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store | Planned |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/shiehn/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches | Planned |
 | [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/shiehn/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol | Planned |

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/scriptorium-codec"]
+members = ["crates/scriptorium-codec", "crates/scriptorium-store"]
 
 [workspace.package]
 version = "0.1.0"
