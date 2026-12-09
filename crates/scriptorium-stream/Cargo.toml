@@ -1,0 +1,35 @@
+[package]
+name = "scriptorium-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Plays long audio files from disk or network without waiting on the audio thread"
+
+[features]
+default = ["fs"]
+# Reading real files with `std::fs`. Turn it off for the web.
+fs = []
+
+[dependencies]
+scriptorium-codec = { path = "../scriptorium-codec" }
+
+[dev-dependencies]
+# For the README's examples.
+scriptorium-store = { path = "../scriptorium-store" }
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[[example]]
+name = "feed_many"
+required-features = ["fs"]
+
+[[example]]
+name = "speed"
+required-features = ["fs"]

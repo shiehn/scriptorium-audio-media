@@ -53,7 +53,3 @@ pub use handle::Handle;
 pub use orphans::collect_orphans;
 pub use sound::{MAX_CHANNELS, MAX_RATE, Sound};
 pub use store::{Inserted, Stats, Store};
-
-#[cfg(doctest)]
-#[doc = include_str!("../../../README.md")]
-struct Readme;

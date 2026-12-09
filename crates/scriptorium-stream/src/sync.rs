@@ -1,0 +1,43 @@
+//! Atomics from `std`, or from `loom` while its models run.
+
+pub(crate) use std::sync::atomic::Ordering;
+
+#[cfg(all(loom, test))]
+pub(crate) use loom::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, fence},
+};
+#[cfg(not(all(loom, test)))]
+pub(crate) use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, fence},
+};
+
+/// Deliberate mistakes that the loom models must catch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mutant {
+    /// `written` is published with Relaxed.
+    RelaxedWritten,
+    /// The feeder withdraws an offer with a plain store.
+    PlainWithdraw,
+    /// The report has no fences.
+    NoFences,
+    /// The feeder drops its `Arc` instead of listing it.
+    DropInstead,
+}
+
+/// The mutant under test.
+#[cfg(all(loom, test))]
+pub(crate) static ACTIVE: std::sync::Mutex<Option<Mutant>> = std::sync::Mutex::new(None);
+
+#[cfg(all(loom, test))]
+pub(crate) fn mutant(m: Mutant) -> bool {
+    *ACTIVE.lock().unwrap() == Some(m)
+}
+
+/// Always false outside the loom models.
+#[cfg(not(all(loom, test)))]
+#[inline]
+pub(crate) const fn mutant(_: Mutant) -> bool {
+    false
+}

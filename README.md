@@ -2,12 +2,12 @@
 
 # Scriptorium
 
-**Audio files in and out, and a shared store for sounds in memory.**
+**Audio files in and out, long files played from disk, and a shared store for sounds in memory.**
 
 Scriptorium is part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio
 applications and DAWs.
 
-**Status: early. Reading WAV and AIFF, writing WAV and the sample store work. Everything else is planned.** It is not on crates.io, and the interface may change.
+**Status: early. Reading WAV and AIFF, writing WAV, the sample store and streaming work. Everything else is planned.** It is not on crates.io, and the interface may change.
 
 **Documentation:** [signalsandsorcery.com/components/scriptorium-audio-media](https://signalsandsorcery.com/components/scriptorium-audio-media/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -100,6 +100,60 @@ fn main() -> Result<(), Box<dyn Error>> {
 A program that only calls `get` should also call `collect` now and then. A plug-in should call `collect_orphans()` before it
 unloads.
 
+## Play a long file from disk
+
+`scriptorium-stream` plays a file that is too long to keep in memory. One half plays on the audio thread and never waits. The
+other half loads ahead, on a thread you run.
+
+```sh
+cargo add scriptorium-stream --git https://github.com/shiehn/scriptorium-audio-media
+```
+
+This reads `tone.wav` at a steady pace, without an audio device:
+
+```rust,no_run
+use scriptorium_stream::{Again, Config, DEFAULT_READ_BYTES, FileFrames, FsSource, State, stream};
+use std::{error::Error, thread, time::Duration};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let file = FsSource::open("tone.wav")?;
+    let source = FileFrames::open(file, 2, DEFAULT_READ_BYTES).map_err(|(_, e)| e)?;
+    let (mut reader, mut feeder) = stream(source, Config::default())?;
+    let feeding = thread::spawn(move || {
+        while !feeder.reader_gone() {
+            match feeder.fill() {
+                Ok(need) if need.again == Again::Now => {}
+                Ok(_) => thread::sleep(Duration::from_millis(2)),
+                Err(e) => eprintln!("tone.wav: {e}"),
+            }
+        }
+    });
+    while !reader.is_ready() && reader.state() == State::Loading {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (mut left, mut right) = ([0.0f32; 480], [0.0f32; 480]);
+    let (mut frames, mut peak) = (0, 0.0f32);
+    while !matches!(reader.state(), State::Ended | State::Failed(_)) {
+        frames += reader.read(&mut [&mut left[..], &mut right[..]]).played;
+        peak = left.iter().chain(&right).fold(peak, |p, s| p.max(s.abs()));
+        thread::sleep(Duration::from_millis(1)); // an audio device sets the pace here
+    }
+    println!("{frames} frames, peak {peak}, {:?}, {:?}", reader.state(), reader.counters());
+    drop(reader);
+    feeding.join().map_err(|_| "the feeder thread panicked")?;
+    Ok(())
+}
+```
+
+- **Seek, loop and prepared starts.** A prepared place starts on an exact frame, with no gap. Loops join without a missing or
+  repeated frame.
+- **When the disk is late,** the sound fades out over 5 ms and comes back where it should be by then, so tracks stay in time.
+- **One thread can feed a hundred streams.** `next_up` picks the one that needs data most.
+- **In a web page,** `Pieces` takes bytes as they arrive from the network.
+- **No unsafe code.** Checked with loom and Miri, and against a simple model with random seeks, loops and late data.
+
+A stream of one second in stereo at 48 kHz takes 768 kB. A plug-in should call `collect()` until it returns 0 before it unloads.
+
 ## What it reads
 
 | File | Samples |
@@ -130,11 +184,14 @@ unloads.
 | Read | 0.2 | 0.5 | 2.0 |
 | Write | 1.2 | 2.5 | 0.4 |
 
+In a stream, reading takes 0.8 ns per stereo frame. Feeding 100 stereo 24-bit streams takes 1.4 % of one core, with the files in
+the system's cache.
+
 In the sample store, cloning and dropping a handle takes 12 ns, and getting a stored sound and dropping it 50 to 110 ns.
 
 ## Planned
 
-Streaming from disk and crash-safe recording to files. No dates yet.
+Crash-safe recording to files. No dates yet.
 
 ## The Signals & Sorcery components
 
@@ -151,7 +208,7 @@ replaced by another crate or by your own code.
 | [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/shiehn/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters | Planned |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/shiehn/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph | Planned |
 | [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, such as gain, pan, meters, a compressor and a limiter | Early: those five work |
-| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Early: WAV and AIFF files, and a sample store |
+| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Early: WAV and AIFF files, streaming and a sample store |
 | [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/shiehn/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store | Planned |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/shiehn/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches | Planned |
 | [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/shiehn/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol | Planned |

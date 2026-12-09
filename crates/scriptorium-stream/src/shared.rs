@@ -1,0 +1,360 @@
+//! Everything the two halves share. All of it is atomics.
+
+use crate::place::{Loop, Place};
+use crate::sync::{AtomicBool, AtomicU32, AtomicU64, Mutant, Ordering, fence, mutant};
+use Ordering::{AcqRel, Acquire, Relaxed, Release};
+
+pub(crate) struct Shared {
+    pub lanes: [Lane; 2],
+    pub offer: Offer,
+    pub report: Report<WORDS>,
+    /// A fault while loading for a waiting reader: `command << 8 | code`.
+    pub load_fault: AtomicU64,
+    pub reader_gone: AtomicBool,
+    pub feeder_gone: AtomicBool,
+}
+
+impl Shared {
+    pub fn new(channels: usize, cap: usize) -> Self {
+        Self {
+            lanes: [Lane::new(channels, cap), Lane::new(channels, cap)],
+            offer: Offer::new(),
+            report: Report::new(),
+            load_fault: AtomicU64::new(0),
+            reader_gone: AtomicBool::new(false),
+            feeder_gone: AtomicBool::new(false),
+        }
+    }
+}
+
+// ---------- Lanes ----------
+
+/// What an offered lane holds. Fixed from the offer until the lane is reused.
+#[derive(Clone, Copy)]
+pub(crate) struct Card {
+    pub plan: Place,
+    /// The reader's command number that the lane was loaded for.
+    pub cmd: u64,
+    /// For a splice: the time in the playing plan at which to switch.
+    pub at: u64,
+}
+
+/// A ring of samples, indexed by plan time. Only the feeder writes it.
+pub(crate) struct Lane {
+    cap: usize,
+    slots: Box<[AtomicU32]>,
+    written: AtomicU64,
+    /// A fault code. The fault lies at time `written`.
+    pub fault: AtomicU64,
+    card: [AtomicU64; 5],
+}
+
+impl Lane {
+    pub fn new(channels: usize, cap: usize) -> Self {
+        Self {
+            cap,
+            slots: (0..channels * cap).map(|_| AtomicU32::new(0)).collect(),
+            written: AtomicU64::new(0),
+            fault: AtomicU64::new(0),
+            card: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn index(&self, time: u64) -> usize {
+        (time % self.cap as u64) as usize
+    }
+
+    fn row(&self, channel: usize) -> &[AtomicU32] {
+        &self.slots[channel * self.cap..][..self.cap]
+    }
+
+    /// Feeder: writes samples from `time` on. They count once published.
+    pub fn write(&self, channel: usize, time: u64, samples: &[f32]) {
+        let (head, tail) = self.row(channel).split_at(self.index(time));
+        for (slot, s) in tail.iter().chain(head).zip(samples) {
+            slot.store(s.to_bits(), Relaxed);
+        }
+    }
+
+    /// Feeder: publishes every sample before `time`.
+    pub fn publish(&self, time: u64) {
+        let order = if mutant(Mutant::RelaxedWritten) {
+            Relaxed
+        } else {
+            Release
+        };
+        self.written.store(time, order);
+    }
+
+    pub fn written(&self) -> u64 {
+        self.written.load(Acquire)
+    }
+
+    /// Reader: copies samples from slot `index` on, at most one lane length.
+    pub fn read(&self, channel: usize, index: usize, out: &mut [f32]) {
+        let (head, tail) = self.row(channel).split_at(index);
+        let (first, second) = out.split_at_mut(tail.len().min(out.len()));
+        for (o, slot) in first.iter_mut().zip(tail) {
+            *o = f32::from_bits(slot.load(Relaxed));
+        }
+        for (o, slot) in second.iter_mut().zip(head) {
+            *o = f32::from_bits(slot.load(Relaxed));
+        }
+    }
+
+    pub fn get(&self, channel: usize, index: usize) -> f32 {
+        f32::from_bits(self.row(channel)[index].load(Relaxed))
+    }
+
+    /// Feeder: prepares the lane for another plan. The lane must not be
+    /// offered or in use. The next offer publishes all of this.
+    pub fn reset(&self, card: &Card, written: u64) {
+        let (a, b) = Loop::pack(card.plan.looped);
+        for (word, v) in self
+            .card
+            .iter()
+            .zip([card.plan.frame, a, b, card.cmd, card.at])
+        {
+            word.store(v, Relaxed);
+        }
+        self.fault.store(0, Relaxed);
+        self.written.store(written, Relaxed);
+    }
+
+    /// Reader: what the lane holds. It can be a mixture if the offer is
+    /// withdrawn meanwhile. Taking the offer then fails, so nothing uses it.
+    /// `Loop::new` keeps a mixed loop from dividing by zero.
+    pub fn card(&self) -> Card {
+        let [frame, a, b, cmd, at] = std::array::from_fn(|i| self.card[i].load(Relaxed));
+        Card {
+            plan: Place {
+                frame,
+                looped: Loop::new(a, b),
+            },
+            cmd,
+            at,
+        }
+    }
+}
+
+// ---------- The offer ----------
+
+/// Why a lane is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// The place that the reader is waiting for.
+    Load = 0,
+    /// `Feeder::seek`.
+    Jump = 1,
+    /// A loop change.
+    Splice = 2,
+    /// Kept for a later `Reader::seek`.
+    Prepared = 3,
+}
+
+/// No offer.
+pub(crate) const NONE: u64 = 0;
+
+/// Serial numbers start at 1 and never repeat. A token that is still there
+/// therefore proves that the same offer was there all along.
+pub(crate) fn token(serial: u64, kind: Kind) -> u64 {
+    serial << 2 | kind as u64
+}
+
+pub(crate) fn kind(token: u64) -> Kind {
+    match token & 3 {
+        0 => Kind::Load,
+        1 => Kind::Jump,
+        2 => Kind::Splice,
+        _ => Kind::Prepared,
+    }
+}
+
+/// Hands the lane that the reader is not using from the feeder to the reader.
+pub(crate) struct Offer(AtomicU64);
+
+impl Offer {
+    pub fn new() -> Self {
+        Self(AtomicU64::new(NONE))
+    }
+
+    /// Feeder: offers the spare lane. No other offer may be open.
+    pub fn put(&self, token: u64) {
+        self.0.store(token, Release);
+    }
+
+    pub fn peek(&self) -> u64 {
+        self.0.load(Acquire)
+    }
+
+    /// Reader: takes the lane and gives up the one it used before. Release
+    /// puts its last copy from the old lane before any reuse of that lane.
+    pub fn take(&self, token: u64) -> bool {
+        self.0
+            .compare_exchange(token, NONE, AcqRel, Relaxed)
+            .is_ok()
+    }
+
+    /// Feeder: withdraws the offer. False if the reader took it first.
+    pub fn withdraw(&self, token: u64) -> bool {
+        if mutant(Mutant::PlainWithdraw) {
+            self.0.store(NONE, Release);
+            return true;
+        }
+        self.0
+            .compare_exchange(token, NONE, AcqRel, Acquire)
+            .is_ok()
+    }
+}
+
+// ---------- The report ----------
+
+/// A sequence lock made of atomics. The reader writes, in a fixed number of
+/// steps. The feeder loads a whole snapshot, or none.
+pub(crate) struct Report<const N: usize> {
+    seq: AtomicU64,
+    words: [AtomicU64; N],
+}
+
+impl<const N: usize> Report<N> {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn write(&self, change: impl FnOnce(&[AtomicU64; N])) {
+        let seq = self.seq.load(Relaxed); // only this side writes it
+        self.seq.store(seq + 1, Relaxed);
+        if !mutant(Mutant::NoFences) {
+            fence(Release);
+        }
+        change(&self.words);
+        self.seq.store(seq + 2, Release);
+    }
+
+    pub fn store(&self, values: &[u64; N]) {
+        self.write(|words| {
+            for (word, v) in words.iter().zip(values) {
+                word.store(*v, Relaxed);
+            }
+        });
+    }
+
+    /// Changes one word and leaves the others.
+    pub fn store_one(&self, index: usize, value: u64) {
+        self.write(|words| {
+            if let Some(word) = words.get(index) {
+                word.store(value, Relaxed);
+            }
+        });
+    }
+
+    pub fn try_load(&self) -> Option<[u64; N]> {
+        let before = self.seq.load(Acquire);
+        let values = std::array::from_fn(|i| self.words[i].load(Relaxed));
+        if !mutant(Mutant::NoFences) {
+            fence(Acquire);
+        }
+        let after = self.seq.load(Relaxed);
+        (before == after && before.is_multiple_of(2)).then_some(values)
+    }
+
+    /// A few tries. With `None` the caller keeps its previous snapshot.
+    pub fn load(&self) -> Option<[u64; N]> {
+        (0..4).find_map(|_| self.try_load())
+    }
+}
+
+pub(crate) const WORDS: usize = 15;
+/// The index of `Words::clock`.
+pub(crate) const CLOCK: usize = 14;
+
+/// What the reader reports.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Words {
+    /// Counts `seek` and `set_loop` calls.
+    pub cmd: u64,
+    /// The command number of the last seek.
+    pub seek_no: u64,
+    /// The command number of a loop request made since then, or 0.
+    pub loop_no: u64,
+    pub looped: Option<Loop>,
+    /// Counts `prepare` calls.
+    pub prep_no: u64,
+    pub prep: Place,
+    /// Counts lanes taken.
+    pub takes: u64,
+    pub plan: Place,
+    /// The lane in use holds `plan`. False while the reader waits for it.
+    pub live: bool,
+    pub clock: u64,
+}
+
+impl Words {
+    pub fn pack(&self) -> [u64; WORDS] {
+        let (la, lb) = Loop::pack(self.looped);
+        let (pa, pb) = Loop::pack(self.prep.looped);
+        let (a, b) = Loop::pack(self.plan.looped);
+        [
+            self.cmd,
+            self.seek_no,
+            self.loop_no,
+            la,
+            lb,
+            self.prep_no,
+            self.prep.frame,
+            pa,
+            pb,
+            self.takes,
+            self.plan.frame,
+            a,
+            b,
+            u64::from(self.live),
+            self.clock,
+        ]
+    }
+
+    pub fn unpack(w: [u64; WORDS]) -> Self {
+        let [
+            cmd,
+            seek_no,
+            loop_no,
+            la,
+            lb,
+            prep_no,
+            pf,
+            pa,
+            pb,
+            takes,
+            f,
+            a,
+            b,
+            live,
+            clock,
+        ] = w;
+        Self {
+            cmd,
+            seek_no,
+            loop_no,
+            looped: Loop::new(la, lb),
+            prep_no,
+            prep: Place {
+                frame: pf,
+                looped: Loop::new(pa, pb),
+            },
+            takes,
+            plan: Place {
+                frame: f,
+                looped: Loop::new(a, b),
+            },
+            live: live != 0,
+            clock,
+        }
+    }
+}
