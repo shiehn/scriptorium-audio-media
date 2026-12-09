@@ -458,6 +458,7 @@ fn the_fade_length_and_curve_can_be_chosen() {
             frames: Some(L as u32),
             curve: FadeCurve::Linear,
         },
+        ..Config::default()
     };
     let (mut reader, mut feeder) = stream(ramp(1000, 16), config).unwrap();
     play(&mut reader, &mut feeder, 10);

@@ -7,17 +7,16 @@
 
 use crate::graves::Graveyard;
 use crate::shared::{Kind, Lane, NONE, Offer, Report, token};
-use crate::sync::{ACTIVE, Arc, AtomicU64, Mutant, Ordering::*};
+use crate::sync::{ACTIVE, Arc, AtomicU64, MODELS, Mutant, Ordering::*};
 use loom::thread;
 use std::sync::atomic::{AtomicBool as StdBool, AtomicUsize as StdUsize};
 use std::sync::{Arc as StdArc, Mutex as StdMutex, PoisonError};
 
-static GATE: StdMutex<()> = StdMutex::new(());
 static YIELD: StdBool = StdBool::new(false);
 
 /// Returns the number of orderings and the number of violations.
 fn explore(mutant: Option<Mutant>, yields: bool, model: fn() -> bool) -> (usize, usize) {
-    let _gate = GATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let _gate = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
     *ACTIVE.lock().unwrap() = mutant;
     YIELD.store(yields, SeqCst);
     let counts = StdArc::new((StdUsize::new(0), StdUsize::new(0)));

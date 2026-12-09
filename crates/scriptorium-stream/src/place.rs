@@ -78,6 +78,40 @@ impl Place {
             _ => frames.saturating_sub(self.frame),
         }
     }
+
+    /// Where a fault from file frame `k` on cuts this plan off: the first time
+    /// at or after `t0` whose frame is `k` or later.
+    ///
+    /// Returns `u64::MAX` if the plan never plays such a frame. Without a loop
+    /// the result can lie beyond the end, so compare it with `length`. O(1).
+    pub(crate) fn bad_from(&self, k: u64, t0: u64) -> u64 {
+        match self.looped {
+            Some(l) if self.frame < l.end => {
+                if k >= l.end {
+                    return u64::MAX; // only frames below the loop's end ever play
+                }
+                // Times 0 to `intro` play the frames from `self.frame` up to the loop's end.
+                let intro = l.end - self.frame;
+                if t0 < intro {
+                    let t = k.saturating_sub(self.frame).max(t0);
+                    if t < intro {
+                        return t;
+                    }
+                }
+                let start = t0.max(intro);
+                let round = l.end - l.start;
+                let offset = (start - intro) % round;
+                // The first bad offset within a round. Below `round`, as `k < l.end`.
+                let bad = k.saturating_sub(l.start);
+                if offset >= bad {
+                    start
+                } else {
+                    start.saturating_add(bad - offset)
+                }
+            }
+            _ => k.saturating_sub(self.frame).max(t0),
+        }
+    }
 }
 
 pub(crate) fn check_loop(looped: Option<Loop>, frames: u64) -> Result<(), OutOfRange> {
@@ -105,6 +139,41 @@ impl fmt::Display for OutOfRange {
 }
 
 impl std::error::Error for OutOfRange {}
+
+/// Why a loop change was refused. Nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LoopError {
+    /// The loop's end lies beyond the end of the file.
+    OutOfRange,
+    /// The stream has one lane ([`Lanes::One`](crate::Lanes::One)) and the
+    /// reader plays from it. With one lane, a loop changes only with a seek.
+    Playing,
+}
+
+impl From<OutOfRange> for LoopError {
+    fn from(_: OutOfRange) -> Self {
+        Self::OutOfRange
+    }
+}
+
+/// So that `assert_eq!(error, OutOfRange)` still holds for a loop out of range.
+impl PartialEq<OutOfRange> for LoopError {
+    fn eq(&self, _: &OutOfRange) -> bool {
+        *self == Self::OutOfRange
+    }
+}
+
+impl fmt::Display for LoopError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfRange => OutOfRange.fmt(f),
+            Self::Playing => f.write_str("a loop cannot change while a stream with one lane plays"),
+        }
+    }
+}
+
+impl std::error::Error for LoopError {}
 
 #[cfg(all(test, not(loom)))]
 mod tests {
@@ -152,5 +221,31 @@ mod tests {
         }
         .frame_at(u64::MAX - 1);
         assert_eq!(late, start + 2, "whole rounds of the 3-frame loop leave 2");
+    }
+
+    #[test]
+    fn a_fault_cuts_a_plan_at_its_first_bad_frame() {
+        let loops = [None, Loop::new(2, 5), Loop::new(0, 1), Loop::new(3, 7)];
+        for frame in 0..9 {
+            for looped in loops {
+                let plan = Place { frame, looped };
+                for k in 0..10 {
+                    for t0 in 0..24 {
+                        let want = (t0..80).find(|&t| plan.frame_at(t) >= k);
+                        let got = plan.bad_from(k, t0);
+                        match want {
+                            Some(t) => assert_eq!(got, t, "{plan:?}, k {k}, t0 {t0}"),
+                            None => assert_eq!(got, u64::MAX, "{plan:?}, k {k}, t0 {t0}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loop_errors_compare_with_out_of_range() {
+        assert_eq!(LoopError::from(OutOfRange), OutOfRange);
+        assert_ne!(LoopError::Playing, OutOfRange);
     }
 }

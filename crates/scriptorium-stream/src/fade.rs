@@ -1,4 +1,4 @@
-//! The level rule for late data.
+//! The level rule for late data, in per-frame decisions.
 //!
 //! `full` is the fade length F in frames. The level `k` runs from 0 to F.
 //! `hand` (R) is the number of loaded frames, counting the one about to play.
@@ -12,6 +12,10 @@
 //! * `R > k + 1`: the level rises to at most `k + 1`, and R is at least `k + 1`.
 //!
 //! So when data stops, the last loaded frame plays at level 0.
+//!
+//! Per-block decisions are in `envelope`. Both use `shape` for the curve.
+
+use crate::FadeCurve;
 
 /// The level for the coming frame.
 ///
@@ -28,13 +32,17 @@ pub(crate) fn next(k: u32, hand: u64, full: u32, all: bool, leaving: bool) -> u3
     }
 }
 
-/// The gain at level `k`: a smooth step from 0 to 1.
-pub(crate) fn gain(k: u32, full: u32, curve: crate::FadeCurve) -> f32 {
-    let g = k as f32 / full as f32;
+/// The gain at a straight-line level `x` from 0 to 1.
+pub(crate) fn shape(x: f32, curve: FadeCurve) -> f32 {
     match curve {
-        crate::FadeCurve::Smooth => g * g * (3.0 - 2.0 * g),
-        crate::FadeCurve::Linear => g,
+        FadeCurve::Smooth => x * x * (3.0 - 2.0 * x),
+        FadeCurve::Linear => x,
     }
+}
+
+/// The gain at level `k`.
+pub(crate) fn gain(k: u32, full: u32, curve: FadeCurve) -> f32 {
+    shape(k as f32 / full as f32, curve)
 }
 
 #[cfg(all(test, not(loom)))]
@@ -75,10 +83,22 @@ mod tests {
     #[test]
     fn the_end_of_the_file_is_not_faded() {
         assert_eq!(next(F, 1, F, true, false), F);
-        for curve in [crate::FadeCurve::Smooth, crate::FadeCurve::Linear] {
+        for curve in [FadeCurve::Smooth, FadeCurve::Linear] {
             assert_eq!(gain(F, F, curve), 1.0);
             assert_eq!(gain(0, F, curve), 0.0);
+            assert_eq!(shape(1.0, curve), 1.0);
+            assert_eq!(shape(0.0, curve), 0.0);
         }
-        assert_eq!(gain(1, F, crate::FadeCurve::Linear), 0.25);
+        assert_eq!(gain(1, F, FadeCurve::Linear), 0.25);
+    }
+
+    #[test]
+    fn shape_and_gain_agree_bit_for_bit() {
+        for k in 0..=F {
+            for curve in [FadeCurve::Smooth, FadeCurve::Linear] {
+                let x = k as f32 / F as f32;
+                assert_eq!(gain(k, F, curve).to_bits(), shape(x, curve).to_bits());
+            }
+        }
     }
 }

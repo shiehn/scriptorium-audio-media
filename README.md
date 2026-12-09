@@ -149,6 +149,9 @@ fn main() -> Result<(), Box<dyn Error>> {
   repeated frame.
 - **When the disk is late,** the sound fades out over 5 ms and comes back where it should be by then, so tracks stay in time.
 - **One thread can feed a hundred streams.** `next_up` picks the one that needs data most.
+- **Match another player exactly.** `Config::play` can decide fades once per block instead of per frame, cut at a seek
+  instead of crossfading, keep one ring instead of two (half the memory), and stop at a fault reported at an exact frame.
+  `Fade` sets the fade's length and curve. The defaults are the behaviour above.
 - **In a web page,** `Pieces` takes bytes as they arrive from the network.
 - **No unsafe code.** Checked with loom and Miri, and against a simple model with random seeks, loops and late data.
 

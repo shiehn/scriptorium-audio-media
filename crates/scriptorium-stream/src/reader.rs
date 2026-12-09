@@ -1,16 +1,24 @@
 //! The half for the audio thread.
+//!
+//! Two renderers share the switches and the hand-over:
+//!
+//! * per-frame decisions, `segment`: the level rule of `fade`;
+//! * per-block decisions, `read_block`: the envelope of `envelope`.
 
-use crate::FadeCurve;
+use crate::envelope::{self, Env, Run};
 use crate::fade;
-use crate::place::{Loop, OutOfRange, Place, check_loop, clip};
-use crate::shared::{CLOCK, Card, Kind, Lane, NONE, Shared, Words, kind};
+use crate::place::{Loop, LoopError, OutOfRange, Place, check_loop, clip};
+use crate::shared::{CLOCK, Card, Kind, Lane, NO_FRAME, NONE, Shared, Words, kind, unpack_request};
 use crate::source::{Fault, Info};
-use crate::sync::{Arc, Ordering};
+use crate::sync::{Arc, Mutant, Ordering, mutant};
+use crate::{Decide, FadeCurve, Lanes, Play, Switch};
 
 /// How a seek will begin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seek {
-    /// The place was prepared and starts on the next frame, at full level.
+    /// The place was prepared and starts on the next frame. With per-frame
+    /// decisions it starts at full level. With per-block decisions it starts
+    /// as a fresh stream does.
     Exact,
     /// The place must load first.
     Loading,
@@ -38,7 +46,9 @@ pub enum State {
     /// The last frame has been played. `seek` starts again.
     Ended,
     /// Reading failed, and the audio before the fault has been played.
-    /// The clock stands still in this state.
+    ///
+    /// With per-frame decisions the clock stands still in this state. With
+    /// per-block decisions it runs on, and the frames are silent.
     Failed(Fault),
 }
 
@@ -53,6 +63,55 @@ pub struct Counters {
     pub loading_frames: u64,
     /// Frames played below full level.
     pub faded_frames: u64,
+    /// Blocks that were late, and not at the end or at a fault.
+    ///
+    /// With per-block decisions, a block of `n` frames is late when the frames
+    /// loaded ahead are fewer than `min(n + F, frames left to the end or to the
+    /// fault)`. This includes blocks waiting after a start or a switch.
+    ///
+    /// With per-frame decisions, a block is late when lateness made it play a
+    /// frame silent or below full level.
+    pub late_blocks: u64,
+    /// Frames due before the end that were not heard, because their gain was
+    /// 0 or their data was missing.
+    ///
+    /// With per-frame decisions the clock stands still at a fault, so nothing
+    /// is due and nothing is counted there.
+    pub silenced_frames: u64,
+    /// Faults reached, counted once per reader.
+    ///
+    /// A fault at time `k` is reached at the first block of `n` frames from
+    /// `t` with `t + n >= k`, if `k` lies before the end.
+    pub faults: u64,
+}
+
+/// A fade-out of the old place after a switch, with per-block decisions.
+#[derive(Clone, Copy)]
+struct Tail {
+    plan: Place,
+    /// The old plan's clock.
+    t: u64,
+    /// Always a fade-out.
+    env: Env,
+}
+
+/// What a lane holds ahead of a clock.
+#[derive(Clone, Copy)]
+struct View {
+    /// Loaded frames from the clock on, stopped at the fault.
+    have: u64,
+    fault: Option<Fault>,
+    /// The plan time of the first bad frame. `u64::MAX` if there is no fault.
+    bad: u64,
+    /// The loaded frames reach the fault.
+    stops: bool,
+}
+
+impl View {
+    /// The fault, if the loaded frames end at it.
+    fn here(&self) -> Option<Fault> {
+        self.fault.filter(|_| self.stops)
+    }
 }
 
 /// The playing half. No method, nor `Drop`, waits, allocates, frees, locks,
@@ -64,7 +123,9 @@ pub struct Reader {
     full: u32,
     /// The shape of every fade.
     curve: FadeCurve,
-    /// The lane in use. The other one belongs to the feeder or is on offer.
+    play: Play,
+    /// The lane in use. With two lanes, the other one belongs to the feeder or
+    /// is on offer.
     lane: usize,
     plan: Place,
     len: u64,
@@ -87,6 +148,23 @@ pub struct Reader {
     changed: bool,
     pub(crate) words: Words,
     counters: Counters,
+    /// Per-block decisions: the envelope.
+    env: Env,
+    /// Per-block decisions: the old place fading out after a switch.
+    btail: Option<Tail>,
+    /// Per-block decisions: the fade-out is for a seek from the feeder.
+    leaving: bool,
+    /// A frame of this place has been heard.
+    sounded: bool,
+    /// One lane: the newest request from the feeder that was adopted or
+    /// overruled.
+    asked: u64,
+    /// One lane: `Shared::holding` as last stored.
+    holding: bool,
+    /// A fault has been counted.
+    faulted: bool,
+    /// Per-frame decisions: this block played a late frame.
+    block_late: bool,
 }
 
 impl Reader {
@@ -102,6 +180,7 @@ impl Reader {
             info,
             full,
             curve,
+            play: Play::default(),
             lane: 0,
             plan: words.plan,
             len: words.plan.length(info.frames),
@@ -117,14 +196,31 @@ impl Reader {
             changed: false,
             words,
             counters: Counters::default(),
+            env: Env::Fresh,
+            btail: None,
+            leaving: false,
+            sounded: false,
+            asked: 0,
+            holding: false,
+            faulted: false,
+            block_late: false,
         }
+    }
+
+    /// Before the first `read`.
+    pub(crate) fn set_play(&mut self, play: Play) {
+        self.play = play;
     }
 
     /// Fills one slice per channel at the file's own rate and moves the clock on.
     ///
     /// The shortest slice sets the block size. Anything beyond it, and any
-    /// slice beyond the stream's channels, is filled with silence.
-    /// With no slices it does nothing.
+    /// slice beyond the stream's channels, is filled with silence. With no
+    /// slices, or slices of length 0, it does nothing.
+    ///
+    /// With per-block decisions, each call is one block, decided at its start.
+    /// The clock advances by the block's length until the end, whether the
+    /// frames were heard or not.
     pub fn read(&mut self, outs: &mut [&mut [f32]]) -> Block {
         let n = outs.iter().map(|o| o.len()).min().unwrap_or(0);
         for (channel, out) in outs.iter_mut().enumerate() {
@@ -133,16 +229,23 @@ impl Reader {
         }
         let used = outs.len().min(self.info.channels);
         let outs = &mut outs[..used];
-        let before = self.t;
-        let (mut done, mut played) = (0, 0);
-        // Every segment is at least one frame long, so this ends.
-        while done < n {
-            let (run, sounded) = self.segment(outs, done, n - done);
-            done += run;
-            if sounded {
-                played += run;
-            }
+        if n == 0 {
+            // Not a block: nothing changes.
+            return Block {
+                played: 0,
+                state: self.state(),
+            };
         }
+        let before = self.t;
+        if self.play.lanes == Lanes::One {
+            self.poll_request();
+        }
+        let played = match self.play.decide {
+            Decide::PerFrame => self.read_frames(outs, n),
+            Decide::PerBlock => self.read_block(outs, n),
+        };
+        // Only after copying: with one lane, the feeder may now reset it.
+        self.sync_holding();
         // Only after copying: the feeder may now overwrite what was played.
         if self.changed {
             self.publish();
@@ -153,6 +256,27 @@ impl Reader {
             played,
             state: self.state(),
         }
+    }
+
+    // ---------- Per-frame decisions ----------
+
+    fn read_frames(&mut self, outs: &mut [&mut [f32]], n: usize) -> usize {
+        let view = self.view_now();
+        self.count_fault(n, &view);
+        self.block_late = false;
+        let (mut done, mut played) = (0, 0);
+        // Every segment is at least one frame long, so this ends.
+        while done < n {
+            let (run, sounded) = self.segment(outs, done, n - done);
+            done += run;
+            if sounded {
+                played += run;
+            }
+        }
+        if self.block_late {
+            self.counters.late_blocks += 1;
+        }
+        played
     }
 
     /// Plays 1 to `left` frames. Returns how many, and whether they sounded.
@@ -169,13 +293,15 @@ impl Reader {
         }
         let mut run = clip(to_end, limit);
         let full = u64::from(self.full);
-        let fault = self.fault(); // before `written`, which is then final
-        let lane = &self.shared.lanes[self.lane];
-        let hand = if self.live {
-            lane.written().saturating_sub(self.t)
+        // The fault before `written`, which is then final.
+        let view = if self.live {
+            self.view_lane(self.lane, self.plan, self.t)
         } else {
-            0
+            self.view_waiting()
         };
+        let fault = view.here();
+        let hand = view.have;
+        let lane = &self.shared.lanes[self.lane];
         let all = hand >= to_end;
 
         if hand == 0 || (self.k == 0 && hand < 2 * full && !all) {
@@ -189,6 +315,8 @@ impl Reader {
             }
             self.t += run as u64;
             self.fresh = false;
+            self.block_late = true;
+            self.counters.silenced_frames += run as u64;
             if self.live {
                 self.counters.late_frames += run as u64;
             } else {
@@ -228,6 +356,12 @@ impl Reader {
                 self.dipping = false;
             } else {
                 self.counters.faded_frames += 1;
+                if !leaving && fault.is_none() {
+                    self.block_late = true;
+                }
+            }
+            if k == 0 {
+                self.counters.silenced_frames += 1;
             }
             put(
                 lane,
@@ -260,20 +394,12 @@ impl Reader {
         }
         self.tail -= run as u32;
         self.tail_t += run as u64;
+        let due = clip(self.len - self.t, run);
+        self.counters.silenced_frames += due as u64;
         self.t = self.t.saturating_add(run as u64).min(self.len);
         self.fresh = false;
         self.counters.faded_frames += run as u64;
         run
-    }
-
-    /// The open offer, unless it is a prepared place or an outdated one.
-    fn offered(&self) -> Option<(u64, Card)> {
-        let token = self.shared.offer.peek();
-        if token == NONE || kind(token) == Kind::Prepared {
-            return None;
-        }
-        let card = self.shared.lanes[1 - self.lane].card();
-        (card.cmd == self.words.cmd).then_some((token, card))
     }
 
     /// No old sound is left that a switch would cut off.
@@ -291,7 +417,7 @@ impl Reader {
         !self.live
             && self.t < self.len
             && (self.fresh || self.quiet(rest))
-            && holds(&self.shared.lanes[1 - self.lane], self.t, need, self.len)
+            && holds(&self.shared.lanes[self.spare()], self.t, need, self.len)
     }
 
     /// Switches lanes if it is time to. Returns how many frames may be played
@@ -308,12 +434,12 @@ impl Reader {
                     }
                 }
                 Kind::Jump => {
-                    if !self.quiet(rest) {
-                        if self.live {
-                            return (left, true);
+                    if self.play.switch == Switch::Cut || self.quiet(rest) {
+                        if self.take(token) {
+                            self.begin(card.plan);
                         }
-                    } else if self.take(token) {
-                        self.begin(card.plan);
+                    } else if self.live {
+                        return (left, true);
                     }
                 }
                 Kind::Splice if self.live && token != self.refused => {
@@ -322,7 +448,8 @@ impl Reader {
                     }
                     let t = self.t - card.at;
                     let len = card.plan.length(self.info.frames);
-                    let lane = &self.shared.lanes[1 - self.lane];
+                    let spare = self.spare();
+                    let lane = &self.shared.lanes[spare];
                     if card.plan.frame_at(t) != self.plan.frame_at(self.t) {
                         self.refused = token;
                     } else if holds(lane, t, u64::from(self.full), len) && self.take(token) {
@@ -338,17 +465,271 @@ impl Reader {
         (left, false)
     }
 
+    // ---------- Per-block decisions ----------
+
+    fn read_block(&mut self, outs: &mut [&mut [f32]], n: usize) -> usize {
+        let rest = std::mem::take(&mut self.rest);
+        if let Some(tail) = self.btail {
+            return self.tail_block(outs, n, tail);
+        }
+        self.block_offers(n, rest);
+        let t = self.t;
+        let left = self.len - t;
+        let m = clip(left, n);
+        if m == 0 {
+            silence(outs, 0, n);
+            return 0;
+        }
+        // Once per block. The fault before `written`, in `view_lane`.
+        let view = if self.live {
+            self.view_lane(self.lane, self.plan, t)
+        } else {
+            self.view_waiting()
+        };
+        let late = self.count_block(n, &view);
+        let normal = envelope::normal(view.have, n as u64, self.full, left);
+        let (env, started) = self.env.decide(t, view.have, normal, self.full);
+        if started && late {
+            self.counters.late_events += 1;
+        }
+        if !matches!(env, Env::Out { .. }) {
+            self.leaving = false;
+        }
+        self.env = env;
+        // Nothing at or beyond `t + have` is read: the envelope ends there.
+        let avail = t.saturating_add(view.have);
+        let (heard, faded) = self.render(outs, self.lane, t, m, env, avail);
+        silence(outs, m, n - m);
+        let silent = (m - heard) as u64;
+        self.counters.silenced_frames += silent;
+        if !self.live {
+            self.counters.loading_frames += silent;
+        } else if view.here().is_none() {
+            self.counters.late_frames += silent;
+        }
+        self.counters.faded_frames += faded;
+        self.t = t + m as u64;
+        self.fresh = false;
+        self.sounded |= heard > 0;
+        heard
+    }
+
+    /// A block in which the old place fades out of its lane while the new
+    /// place's clock runs, silent.
+    fn tail_block(&mut self, outs: &mut [&mut [f32]], n: usize, mut tail: Tail) -> usize {
+        let view = self.view_lane(self.lane, tail.plan, tail.t);
+        tail.env = tail.env.shorten(tail.t, view.have);
+        let avail = tail.t.saturating_add(view.have);
+        let (heard, faded) = self.render(outs, self.lane, tail.t, n, tail.env, avail);
+        tail.t = tail.t.saturating_add(n as u64);
+        self.btail = (!tail.env.quiet(tail.t)).then_some(tail);
+        let waiting = self.view_waiting();
+        self.count_block(n, &waiting);
+        let due = clip(self.len - self.t, n);
+        self.counters.silenced_frames += due as u64;
+        self.counters.loading_frames += due as u64;
+        self.counters.faded_frames += faded;
+        self.t += due as u64;
+        heard
+    }
+
+    /// Takes an offer at the start of a block, or starts leaving for one.
+    fn block_offers(&mut self, n: usize, rest: bool) {
+        let Some((token, card)) = self.offered() else {
+            return;
+        };
+        match kind(token) {
+            Kind::Load => {
+                if !self.live && self.take(token) {
+                    self.live = true;
+                }
+            }
+            Kind::Jump => {
+                if self.play.switch == Switch::Cut || self.quiet_block(rest) {
+                    if self.take(token) {
+                        self.begin(card.plan);
+                    }
+                } else if self.live && !self.leaving {
+                    let view = self.view_lane(self.lane, self.plan, self.t);
+                    match self.env.leave(self.t, view.have, self.full) {
+                        Some(out) => {
+                            self.env = out;
+                            self.leaving = true;
+                        }
+                        None => {
+                            if self.take(token) {
+                                self.begin(card.plan);
+                            }
+                        }
+                    }
+                }
+            }
+            Kind::Splice if self.live && token != self.refused && self.t >= card.at => {
+                let t = self.t - card.at;
+                if card.plan.frame_at(t) != self.plan.frame_at(self.t) {
+                    self.refused = token;
+                    return;
+                }
+                let len = card.plan.length(self.info.frames);
+                // The envelope keeps no times at full gain or in silence, so the
+                // clock may change under it.
+                let ok = match self.env {
+                    Env::Fresh | Env::Silent => true,
+                    Env::Full => {
+                        let view = self.view_lane(self.spare(), card.plan, t);
+                        envelope::normal(view.have, n as u64, self.full, len.saturating_sub(t))
+                    }
+                    Env::In { .. } | Env::Out { .. } => false,
+                };
+                if ok && self.take(token) {
+                    (self.plan, self.len, self.t) = (card.plan, len, t);
+                }
+            }
+            Kind::Splice | Kind::Prepared => {}
+        }
+    }
+
+    /// No old sound is left at this block's start that a switch would cut off.
+    fn quiet_block(&self, rest: bool) -> bool {
+        rest || !self.live || self.t >= self.len || self.env.quiet(self.t)
+    }
+
+    /// The fade-out of the playing place when the reader leaves it.
+    fn block_tail(&self) -> Option<Tail> {
+        let t = self.t;
+        let view = self.view_lane(self.lane, self.plan, t);
+        let env = self.env.leave(t, view.have, self.full)?;
+        Some(Tail {
+            plan: self.plan,
+            t,
+            env,
+        })
+    }
+
+    /// Plays `count` frames of `env` from time `from` of lane `index`. Frames
+    /// at or beyond `avail` are silent and are not read. Returns the frames
+    /// heard, and those heard below full gain.
+    fn render(
+        &self,
+        outs: &mut [&mut [f32]],
+        index: usize,
+        from: u64,
+        count: usize,
+        env: Env,
+        avail: u64,
+    ) -> (usize, u64) {
+        let lane = &self.shared.lanes[index];
+        let (mut heard, mut faded) = (0, 0);
+        let mut i = 0;
+        while i < count {
+            let f = from.saturating_add(i as u64);
+            let rest = count - i;
+            let room = clip(avail.saturating_sub(f), rest);
+            if room == 0 {
+                silence(outs, i, rest);
+                break;
+            }
+            // Every run is at least one frame long, so this ends.
+            match env.run(f, self.full) {
+                Run::Copy(len) => {
+                    let len = clip(len, room);
+                    let start = lane.index(f);
+                    for (channel, out) in outs.iter_mut().enumerate() {
+                        lane.read(channel, start, &mut out[i..i + len]);
+                    }
+                    heard += len;
+                    i += len;
+                }
+                Run::Zero(len) => {
+                    let len = clip(len, rest);
+                    silence(outs, i, len);
+                    i += len;
+                }
+                Run::Fade(x) => {
+                    let gain = fade::shape(x, self.curve);
+                    let slot = lane.index(f);
+                    for (channel, out) in outs.iter_mut().enumerate() {
+                        out[i] = lane.get(channel, slot) * gain;
+                    }
+                    heard += 1;
+                    faded += 1;
+                    i += 1;
+                }
+            }
+        }
+        (heard, faded)
+    }
+
+    // ---------- Counting ----------
+
+    /// Counts a fault once, at the first block that reaches it.
+    fn count_fault(&mut self, n: usize, view: &View) {
+        let reached = self.t.saturating_add(n as u64) >= view.bad;
+        if !self.faulted && view.fault.is_some() && view.bad < self.len && reached {
+            self.faulted = true;
+            self.counters.faults += 1;
+        }
+    }
+
+    /// Counts a block of `n` frames from the clock. Returns whether it is late.
+    fn count_block(&mut self, n: usize, view: &View) -> bool {
+        self.count_fault(n, view);
+        let left = self.len - self.t;
+        let to_fault = view.bad.saturating_sub(self.t);
+        let want = (n as u64)
+            .saturating_add(u64::from(self.full))
+            .min(left.min(to_fault));
+        let late = view.have < want;
+        if late {
+            self.counters.late_blocks += 1;
+        }
+        late
+    }
+
+    // ---------- Lanes and offers ----------
+
+    /// The lane that offers come in: the other one, or with one lane, the same.
+    fn spare(&self) -> usize {
+        match self.play.lanes {
+            Lanes::Two => 1 - self.lane,
+            Lanes::One => self.lane,
+        }
+    }
+
+    /// The open offer, unless it is a prepared place or an outdated one.
+    fn offered(&self) -> Option<(u64, Card)> {
+        if self.play.lanes == Lanes::One && self.live {
+            return None; // the only lane is in use, so nothing can be offered
+        }
+        let token = self.shared.offer.peek();
+        if token == NONE || kind(token) == Kind::Prepared {
+            return None;
+        }
+        let card = self.shared.lanes[self.spare()].card();
+        (card.cmd == self.words.cmd).then_some((token, card))
+    }
+
+    /// The offered lane, if it holds the place that the reader waits for.
+    fn load_lane(&self) -> Option<usize> {
+        self.offered()
+            .filter(|(token, _)| kind(*token) == Kind::Load)
+            .map(|_| self.spare())
+    }
+
     fn take(&mut self, token: u64) -> bool {
         let taken = self.shared.offer.take(token);
         if taken {
-            self.lane = 1 - self.lane;
+            if self.play.lanes == Lanes::Two {
+                self.lane = 1 - self.lane;
+            }
             self.words.takes += 1;
             self.changed = true;
         }
         taken
     }
 
-    /// Starts `plan` at full level from the lane just taken.
+    /// Starts `plan` from the lane just taken: at full level with per-frame
+    /// decisions, as a fresh stream with per-block decisions.
     fn begin(&mut self, plan: Place) {
         self.plan = plan;
         self.len = plan.length(self.info.frames);
@@ -357,6 +738,50 @@ impl Reader {
         self.dipping = false;
         self.tail = 0;
         self.k = self.full;
+        self.env = Env::Fresh;
+        self.btail = None;
+        self.leaving = false;
+        self.sounded = false;
+    }
+
+    /// One lane: adopts a seek from the feeder, at the start of a block.
+    fn poll_request(&mut self) {
+        let Some(words) = self.shared.request.try_load() else {
+            return; // being written: seen at the next block
+        };
+        let (serial, place) = unpack_request(words);
+        if serial == 0 || (serial <= self.asked && !mutant(Mutant::RequestTwice)) {
+            return;
+        }
+        self.asked = self.asked.max(serial);
+        if place.check(self.info.frames).is_ok() {
+            self.switch(place, false);
+        }
+    }
+
+    /// One lane: a request from the feeder that is not adopted yet.
+    fn request_pending(&self) -> bool {
+        self.play.lanes == Lanes::One
+            && match self.shared.request.try_load() {
+                Some(words) => unpack_request(words).0 > self.asked,
+                None => true,
+            }
+    }
+
+    /// The old place still plays out of a lane after a switch.
+    fn tailing(&self) -> bool {
+        (!self.live && self.tail > 0) || self.btail.is_some()
+    }
+
+    /// One lane: tells the feeder whether the reader still plays out of the
+    /// lane although it reports that it waits. Call before publishing a switch,
+    /// and after copying.
+    fn sync_holding(&mut self) {
+        let want = self.play.lanes == Lanes::One && !self.live && self.tailing();
+        if want != self.holding {
+            self.holding = want;
+            self.shared.holding.store(want, Ordering::Release);
+        }
     }
 
     fn publish(&mut self) {
@@ -367,37 +792,112 @@ impl Reader {
         self.changed = false;
     }
 
-    fn fault(&self) -> Option<Fault> {
-        let code = if self.live {
-            self.shared.lanes[self.lane].fault.load(Ordering::Acquire)
-        } else {
-            let word = self.shared.load_fault.load(Ordering::Acquire);
-            if word >> 8 == self.words.cmd {
-                word & 0xff
-            } else {
-                0
-            }
-        };
-        Fault::from_code(code).or_else(|| {
-            let gone = self.shared.feeder_gone.load(Ordering::Acquire);
-            gone.then_some(Fault::FeederGone)
-        })
+    // ---------- What is loaded ----------
+
+    fn gone(&self) -> Option<Fault> {
+        let gone = self.shared.feeder_gone.load(Ordering::Acquire);
+        gone.then_some(Fault::FeederGone)
     }
 
-    /// Loaded frames ahead of the clock.
-    fn hand(&self) -> u64 {
-        let lane = if self.live {
-            self.lane
-        } else if self
-            .offered()
-            .is_some_and(|(token, _)| kind(token) == Kind::Load)
-        {
-            1 - self.lane
-        } else {
-            return 0;
+    /// What lane `index` holds for `plan` from time `t` on.
+    fn view_lane(&self, index: usize, plan: Place, t: u64) -> View {
+        let lane = &self.shared.lanes[index];
+        let (code, frame) = lane.fault_view();
+        let fault = Fault::from_code(code).or_else(|| self.gone());
+        // After the fault, so that `written` is final if there is one.
+        let written = lane.written();
+        let bad = match fault {
+            None => u64::MAX,
+            Some(_) if code != 0 && frame != NO_FRAME => plan.bad_from(frame, t),
+            Some(_) => written,
         };
-        self.shared.lanes[lane].written().saturating_sub(self.t)
+        View {
+            have: written.min(bad).saturating_sub(t),
+            fault,
+            bad,
+            // Also once the clock has run past everything loaded: the fault then lies behind it.
+            stops: bad <= written.max(t),
+        }
     }
+
+    /// Nothing is loaded for the place that the reader waits for, unless a
+    /// lane is on offer.
+    fn view_waiting(&self) -> View {
+        let word = self.shared.load_fault.load(Ordering::Acquire);
+        let code = if word >> 8 == self.words.cmd {
+            word & 0xff
+        } else {
+            0
+        };
+        let fault = Fault::from_code(code).or_else(|| self.gone());
+        View {
+            have: 0,
+            fault,
+            bad: if fault.is_some() { self.t } else { u64::MAX },
+            stops: fault.is_some(),
+        }
+    }
+
+    /// What is loaded ahead of the clock, counting a lane on offer.
+    fn view_now(&self) -> View {
+        if self.live {
+            return self.view_lane(self.lane, self.plan, self.t);
+        }
+        let waiting = self.view_waiting();
+        match self.load_lane() {
+            Some(index) => {
+                let view = self.view_lane(index, self.plan, self.t);
+                if view.fault.is_some() {
+                    view
+                } else {
+                    View {
+                        have: view.have,
+                        bad: if waiting.fault.is_some() {
+                            self.t.saturating_add(view.have)
+                        } else {
+                            u64::MAX
+                        },
+                        ..waiting
+                    }
+                }
+            }
+            None => waiting,
+        }
+    }
+
+    /// Loaded frames ahead of the clock, up to a fault.
+    fn hand(&self) -> u64 {
+        if self.live {
+            return self.view_lane(self.lane, self.plan, self.t).have;
+        }
+        match self.load_lane() {
+            Some(index) => self.view_lane(index, self.plan, self.t).have,
+            None => 0,
+        }
+    }
+
+    /// The next `read` would take an open seek from the feeder at once.
+    fn takes_jump(&self) -> bool {
+        self.play.switch == Switch::Cut
+            || match self.play.decide {
+                Decide::PerFrame => self.quiet(self.rest),
+                Decide::PerBlock => self.quiet_block(self.rest),
+            }
+    }
+
+    /// The lane, plan and clock that the next block would play from.
+    fn next_lane(&self) -> Option<(usize, Place, u64)> {
+        if let Some((token, card)) = self.offered() {
+            match kind(token) {
+                Kind::Jump if self.takes_jump() => return Some((self.spare(), card.plan, 0)),
+                Kind::Load if !self.live => return Some((self.spare(), self.plan, self.t)),
+                _ => {}
+            }
+        }
+        self.live.then_some((self.lane, self.plan, self.t))
+    }
+
+    // ---------- Public ----------
 
     /// The file frame the clock is at: the one `read` plays next. While data
     /// is late or a seek is loading, it is the frame that should be playing.
@@ -405,8 +905,29 @@ impl Reader {
         self.plan.frame_at(self.t)
     }
 
+    /// The plan's clock: frames since the last switch, capped at the plan's
+    /// length. A loop change while waiting starts it again at 0.
+    ///
+    /// With per-block decisions it advances by every block's length until the
+    /// end, whether the frames were heard or not.
+    pub fn clock(&self) -> u64 {
+        self.t
+    }
+
+    /// The options the stream was made with.
+    pub fn play(&self) -> Play {
+        self.play
+    }
+
     /// What the reader is doing.
     pub fn state(&self) -> State {
+        match self.play.decide {
+            Decide::PerFrame => self.state_frames(),
+            Decide::PerBlock => self.state_block(),
+        }
+    }
+
+    fn state_frames(&self) -> State {
         if !self.live && self.tail > 0 {
             return State::Loading;
         }
@@ -417,16 +938,54 @@ impl Reader {
         if ready && !self.dipping {
             return State::Playing;
         }
-        let fault = self.fault(); // before `hand`
-        match fault {
-            Some(fault) if !ready && (!self.live || self.hand() == 0) => State::Failed(fault),
+        let view = self.view_now();
+        match view.here() {
+            Some(fault) if !ready && (!self.live || view.have == 0) => State::Failed(fault),
             _ if self.live => State::Late,
             _ => State::Loading,
         }
     }
 
+    fn state_block(&self) -> State {
+        if self.btail.is_some() {
+            return State::Loading;
+        }
+        if self.t >= self.len {
+            return State::Ended;
+        }
+        let view = self.view_now();
+        if let Some(fault) = view.here()
+            && view.have == 0
+        {
+            return State::Failed(fault);
+        }
+        match self.env {
+            Env::Full | Env::In { .. } => State::Playing,
+            Env::Out { .. } if self.leaving => State::Playing,
+            Env::Out { .. } => State::Late,
+            Env::Fresh | Env::Silent => {
+                if self.is_ready_for(1) {
+                    State::Playing
+                } else if self.sounded {
+                    State::Late
+                } else {
+                    State::Loading
+                }
+            }
+        }
+    }
+
     /// True if the next `read` can start at once with loaded audio.
+    ///
+    /// With per-block decisions it is [`is_ready_for(1)`](Self::is_ready_for).
     pub fn is_ready(&self) -> bool {
+        match self.play.decide {
+            Decide::PerFrame => self.is_ready_frames(),
+            Decide::PerBlock => self.is_ready_for(1),
+        }
+    }
+
+    fn is_ready_frames(&self) -> bool {
         if self.live {
             let (hand, to_end) = (self.hand(), self.len - self.t);
             let sounding = self.k > 0 && hand > 0;
@@ -434,12 +993,36 @@ impl Reader {
         }
         self.offered().is_some_and(|(token, _)| match kind(token) {
             Kind::Load => self.load_ready(self.rest),
-            Kind::Jump => self.quiet(self.rest),
+            Kind::Jump => self.takes_jump(),
             _ => false,
         })
     }
 
-    /// Seconds of audio loaded ahead of the clock.
+    /// True if a block of `n` frames read now would play normally. That is,
+    /// the frames loaded ahead of the clock, up to a fault, are more than 0 and
+    /// at least `min(n + F, frames left to the end)`, where F is the fade
+    /// length.
+    ///
+    /// It looks at the place that the next `read` plays from: a lane on offer
+    /// that it would take, or a seek from the feeder that it would adopt, which
+    /// is never ready. Changes nothing.
+    ///
+    /// Made for per-block decisions, where it tells whether the next block
+    /// plays at full gain. With per-frame decisions it only tells whether the
+    /// data is there.
+    pub fn is_ready_for(&self, n: usize) -> bool {
+        if self.tailing() || self.request_pending() {
+            return false;
+        }
+        let Some((index, plan, t)) = self.next_lane() else {
+            return false;
+        };
+        let len = plan.length(self.info.frames);
+        let view = self.view_lane(index, plan, t);
+        envelope::normal(view.have, n as u64, self.full, len.saturating_sub(t))
+    }
+
+    /// Seconds of audio loaded ahead of the clock, up to a fault.
     pub fn buffered(&self) -> f64 {
         self.hand() as f64 / self.info.sample_rate
     }
@@ -461,48 +1044,107 @@ impl Reader {
 
     /// Moves the clock to `to`, from the next frame read.
     ///
-    /// Prepared: an exact cut with no gap. Otherwise: at most 5 ms of the old
-    /// sound fading out, silence, then a fade-in where the clock is by then.
-    /// If the place is loaded before the next `read`, it starts exactly too.
+    /// With the default [`Switch::Crossfade`]:
     ///
-    /// A place at the end of the file has nothing to load: the old sound fades
-    /// out and the state becomes `Ended`.
+    /// * **Prepared:** an exact cut with no gap.
+    /// * **Otherwise:** at most one fade length of the old sound fading out,
+    ///   silence, then the new place. With per-frame decisions it fades in
+    ///   where the clock is by then. If it is loaded before the next `read`, it
+    ///   starts exactly too.
+    ///
+    /// With [`Switch::Cut`] the old sound stops at once.
+    ///
+    /// With per-block decisions the new place starts as a fresh stream does:
+    /// at full gain if its first block is normal, else silent until a block is
+    /// normal, then fading in.
+    ///
+    /// With [`Lanes::One`] nothing is prepared, so this always returns
+    /// [`Seek::Loading`].
+    ///
+    /// A place at the end of the file has nothing to load. The old sound stops
+    /// or fades out, and the state becomes `Ended`.
     pub fn seek(&mut self, to: Place) -> Result<Seek, OutOfRange> {
         to.check(self.info.frames)?;
+        if self.play.lanes == Lanes::One {
+            // A request from the feeder made before this seek is overruled.
+            if let Some(words) = self.shared.request.load() {
+                self.asked = self.asked.max(unpack_request(words).0);
+            }
+        }
         let exact = match self.prepared(to) {
             Some(token) => self.take(token),
             None => false,
         };
+        self.switch(to, exact);
+        Ok(if exact { Seek::Exact } else { Seek::Loading })
+    }
+
+    /// Leaves the playing place for `to`. `exact`: the lane for `to` was just
+    /// taken.
+    fn switch(&mut self, to: Place, exact: bool) {
         self.words.cmd += 1;
         self.words.seek_no = self.words.cmd;
         self.words.loop_no = 0;
         if exact {
             self.begin(to);
         } else {
-            if self.live {
-                self.tail = clip(self.hand(), self.k as usize) as u32;
-                self.tail_t = self.t;
-            }
-            if self.rest {
-                self.tail = 0;
+            let keep = self.play.switch == Switch::Crossfade && !self.rest;
+            match self.play.decide {
+                Decide::PerFrame => {
+                    if self.live {
+                        self.tail = clip(self.hand(), self.k as usize) as u32;
+                        self.tail_t = self.t;
+                    }
+                    if !keep {
+                        self.tail = 0;
+                    }
+                }
+                Decide::PerBlock => {
+                    if self.live {
+                        self.btail = self.block_tail();
+                    }
+                    if !keep {
+                        self.btail = None;
+                    }
+                }
             }
             self.live = false;
             self.plan = to;
             self.len = to.length(self.info.frames);
             self.t = 0;
             self.dipping = false;
+            self.env = Env::Fresh;
+            self.leaving = false;
+            self.sounded = false;
         }
         self.fresh = true;
+        // Before the report that says the reader waits.
+        self.sync_holding();
         self.publish();
-        Ok(if exact { Seek::Exact } else { Seek::Loading })
     }
 
     /// Changes the loop without moving.
     ///
     /// Usually heard from about 100 ms after the next `fill`. Until then the
     /// old loop goes on. While a seek is loading, it applies at once.
+    ///
+    /// With [`Lanes::One`], a loop cannot change while the reader plays. That
+    /// refusal is reported as `Err(OutOfRange)` too. Use
+    /// [`try_set_loop`](Self::try_set_loop) to tell the two apart.
     pub fn set_loop(&mut self, looped: Option<Loop>) -> Result<(), OutOfRange> {
+        self.try_set_loop(looped).map_err(|_| OutOfRange)
+    }
+
+    /// As [`set_loop`](Self::set_loop), with the reason for a refusal.
+    ///
+    /// [`LoopError::Playing`]: the stream has one lane and the reader plays
+    /// from it. With one lane, a loop changes only while waiting, or with a
+    /// seek.
+    pub fn try_set_loop(&mut self, looped: Option<Loop>) -> Result<(), LoopError> {
         check_loop(looped, self.info.frames)?;
+        if self.play.lanes == Lanes::One && self.live {
+            return Err(LoopError::Playing);
+        }
         self.words.cmd += 1;
         self.words.loop_no = self.words.cmd;
         self.words.looped = looped;
@@ -520,6 +1162,8 @@ impl Reader {
 
     /// Asks for `at` to be loaded for a later `seek`. One place per stream:
     /// the newest request wins. Using it uses it up.
+    ///
+    /// With [`Lanes::One`] it is accepted, but nothing is loaded.
     pub fn prepare(&mut self, at: Place) -> Result<(), OutOfRange> {
         at.check(self.info.frames)?;
         self.words.prep_no += 1;
@@ -528,17 +1172,20 @@ impl Reader {
         Ok(())
     }
 
-    /// True if `seek(at)` would be exact right now.
+    /// True if `seek(at)` would be exact right now. Never with [`Lanes::One`].
     pub fn is_prepared(&self, at: Place) -> bool {
         self.prepared(at).is_some()
     }
 
     fn prepared(&self, at: Place) -> Option<u64> {
+        if self.play.lanes == Lanes::One {
+            return None;
+        }
         let token = self.shared.offer.peek();
         if token == NONE || kind(token) != Kind::Prepared {
             return None;
         }
-        let lane = &self.shared.lanes[1 - self.lane];
+        let lane = &self.shared.lanes[self.spare()];
         let len = at.length(self.info.frames);
         let ready = lane.card().plan == at && holds(lane, 0, u64::from(self.full), len);
         ready.then_some(token)

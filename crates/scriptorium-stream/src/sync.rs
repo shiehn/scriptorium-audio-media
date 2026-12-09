@@ -24,11 +24,27 @@ pub(crate) enum Mutant {
     NoFences,
     /// The feeder drops its `Arc` instead of listing it.
     DropInstead,
+    /// With one lane, the feeder trusts a report that says "waiting" without
+    /// checking that the count of lanes taken matches its own.
+    ResetWithoutRelease,
+    /// With one lane, the feeder resets the lane while the reader still plays
+    /// an old place out of it.
+    ResetDuringTail,
+    /// The feeder stores a fault's code before its frame.
+    FaultFrameLate,
+    /// The reader adopts the feeder's request again at every block.
+    RequestTwice,
 }
 
 /// The mutant under test.
 #[cfg(all(loom, test))]
 pub(crate) static ACTIVE: std::sync::Mutex<Option<Mutant>> = std::sync::Mutex::new(None);
+
+/// Held for the whole of one model run, real or mutant, by every loom module.
+/// `ACTIVE` is one global for the whole test binary, so two models running at
+/// once on the test harness's threads would see each other's mutant.
+#[cfg(all(loom, test))]
+pub(crate) static MODELS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(all(loom, test))]
 pub(crate) fn mutant(m: Mutant) -> bool {

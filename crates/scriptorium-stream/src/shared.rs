@@ -6,6 +6,7 @@ use crate::sync::{AtomicBool, AtomicU32, AtomicU64, Mutant, Ordering, fence, mut
 use Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 pub(crate) struct Shared {
+    /// With one lane, the second one is empty and never used.
     pub lanes: [Lane; 2],
     pub offer: Offer,
     pub report: Report<WORDS>,
@@ -13,12 +14,22 @@ pub(crate) struct Shared {
     pub load_fault: AtomicU64,
     pub reader_gone: AtomicBool,
     pub feeder_gone: AtomicBool,
+    /// With one lane: a seek from the feeder, for the reader to adopt at its
+    /// next block. The roles of `report` are reversed here: the feeder writes
+    /// and the reader reads.
+    pub request: Report<REQUEST>,
+    /// With one lane: the reader still plays an old place out of the lane,
+    /// although its report says that it waits, so the feeder must not reset
+    /// the lane. The reader sets it before that report, and clears it with
+    /// Release after its last copy from the lane.
+    pub holding: AtomicBool,
 }
 
 impl Shared {
+    /// One lane, as with `Lanes::One`.
     #[cfg(all(loom, test))]
-    pub fn new(channels: usize, cap: usize) -> Self {
-        Self::with_lanes([Lane::new(channels, cap), Lane::new(channels, cap)])
+    pub fn one(channels: usize, cap: usize) -> Self {
+        Self::with_lanes([Lane::new(channels, cap), Lane::empty()])
     }
 
     pub fn with_lanes(lanes: [Lane; 2]) -> Self {
@@ -29,6 +40,8 @@ impl Shared {
             load_fault: AtomicU64::new(0),
             reader_gone: AtomicBool::new(false),
             feeder_gone: AtomicBool::new(false),
+            request: Report::new(),
+            holding: AtomicBool::new(false),
         }
     }
 }
@@ -45,13 +58,20 @@ pub(crate) struct Card {
     pub at: u64,
 }
 
+/// "No fault frame": a fault lies where loading stopped, at `written`.
+pub(crate) const NO_FRAME: u64 = u64::MAX;
+
 /// A ring of samples, indexed by plan time. Only the feeder writes it.
 pub(crate) struct Lane {
     cap: usize,
     slots: Box<dyn RingMemory>,
     written: AtomicU64,
-    /// A fault code. The fault lies at time `written`.
+    /// A fault code, or 0. The fault lies at `fault_frame`, or at time
+    /// `written` if that is `NO_FRAME`.
     pub fault: AtomicU64,
+    /// The first bad frame of the file. Only the feeder writes it, and only
+    /// ever lowers it until the lane is reset or the fault is cleared.
+    fault_frame: AtomicU64,
     card: [AtomicU64; 5],
 }
 
@@ -70,8 +90,15 @@ impl Lane {
             slots,
             written: AtomicU64::new(0),
             fault: AtomicU64::new(0),
+            fault_frame: AtomicU64::new(NO_FRAME),
             card: std::array::from_fn(|_| AtomicU64::new(0)),
         }
+    }
+
+    /// The unused second lane of a stream with one lane. It holds no slots,
+    /// and nothing may index it.
+    pub fn empty() -> Self {
+        Self::with_memory(Box::new(Box::<[AtomicU32]>::default()), 0)
     }
 
     pub fn cap(&self) -> usize {
@@ -124,6 +151,43 @@ impl Lane {
         f32::from_bits(self.row(channel)[index].load(Relaxed))
     }
 
+    /// Feeder: the frames from file frame `frame` on are bad. With `NO_FRAME`,
+    /// everything from `written` on is.
+    ///
+    /// A lower frame replaces a higher one, never the other way. The frame is
+    /// stored before the code, which is stored with Release. So a reader that
+    /// sees the code also sees the frame.
+    pub fn mark_fault(&self, frame: u64, code: u64) {
+        if mutant(Mutant::FaultFrameLate) {
+            self.fault.store(code, Release);
+            self.lower_fault_frame(frame);
+            return;
+        }
+        self.lower_fault_frame(frame);
+        self.fault.store(code, Release);
+    }
+
+    fn lower_fault_frame(&self, frame: u64) {
+        // Only the feeder writes it, so a load and a store are enough.
+        if frame < self.fault_frame.load(Relaxed) {
+            self.fault_frame.store(frame, Relaxed);
+        }
+    }
+
+    /// Reader: the fault code, or 0, and the first bad file frame, or
+    /// `NO_FRAME`. Load it before `written`, which is final once a fault is
+    /// seen.
+    pub fn fault_view(&self) -> (u64, u64) {
+        let code = self.fault.load(Acquire);
+        (code, self.fault_frame.load(Relaxed))
+    }
+
+    /// Feeder: forgets the fault, for `retry`.
+    pub fn clear_fault(&self) {
+        self.fault.store(0, Release);
+        self.fault_frame.store(NO_FRAME, Relaxed);
+    }
+
     /// Feeder: prepares the lane for another plan. The lane must not be
     /// offered or in use. The next offer publishes all of this.
     pub fn reset(&self, card: &Card, written: u64) {
@@ -136,6 +200,7 @@ impl Lane {
             word.store(v, Relaxed);
         }
         self.fault.store(0, Relaxed);
+        self.fault_frame.store(NO_FRAME, Relaxed);
         self.written.store(written, Relaxed);
     }
 
@@ -162,11 +227,11 @@ impl Lane {
 pub(crate) enum Kind {
     /// The place that the reader is waiting for.
     Load = 0,
-    /// `Feeder::seek`.
+    /// `Feeder::seek`, with two lanes.
     Jump = 1,
-    /// A loop change.
+    /// A loop change, with two lanes.
     Splice = 2,
-    /// Kept for a later `Reader::seek`.
+    /// Kept for a later `Reader::seek`, with two lanes.
     Prepared = 3,
 }
 
@@ -188,7 +253,8 @@ pub(crate) fn kind(token: u64) -> Kind {
     }
 }
 
-/// Hands the lane that the reader is not using from the feeder to the reader.
+/// Hands a lane from the feeder to the reader: the lane the reader is not
+/// using, or with one lane, the only one after the reader gave it up.
 pub(crate) struct Offer(AtomicU64);
 
 impl Offer {
@@ -227,8 +293,8 @@ impl Offer {
 
 // ---------- The report ----------
 
-/// A sequence lock made of atomics. The reader writes, in a fixed number of
-/// steps. The feeder loads a whole snapshot, or none.
+/// A sequence lock made of atomics. One side writes, in a fixed number of
+/// steps. The other side loads a whole snapshot, or none.
 pub(crate) struct Report<const N: usize> {
     seq: AtomicU64,
     words: [AtomicU64; N],
@@ -292,7 +358,7 @@ pub(crate) const CLOCK: usize = 14;
 /// What the reader reports.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Words {
-    /// Counts `seek` and `set_loop` calls.
+    /// Counts `seek` and `set_loop` calls, and adopted requests.
     pub cmd: u64,
     /// The command number of the last seek.
     pub seek_no: u64,
@@ -371,4 +437,26 @@ impl Words {
             clock,
         }
     }
+}
+
+// ---------- The request (one lane) ----------
+
+/// The words of a request: `[serial, frame, loop start, loop end]`.
+pub(crate) const REQUEST: usize = 4;
+
+/// A seek from the feeder. Serial numbers start at 1, and 0 means "none".
+pub(crate) fn pack_request(serial: u64, place: Place) -> [u64; REQUEST] {
+    let (a, b) = Loop::pack(place.looped);
+    [serial, place.frame, a, b]
+}
+
+pub(crate) fn unpack_request(w: [u64; REQUEST]) -> (u64, Place) {
+    let [serial, frame, a, b] = w;
+    (
+        serial,
+        Place {
+            frame,
+            looped: Loop::new(a, b),
+        },
+    )
 }
