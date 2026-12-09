@@ -149,3 +149,27 @@ fn a_dropped_store_frees_what_nobody_holds_and_orphans_the_rest() {
     collect_orphans();
     assert_eq!(log.drops(), 2);
 }
+
+/// A sound a method was given but did not store waits for `collect` too: a second insert under a
+/// key already taken, and a load that does not fit.
+#[test]
+fn sounds_given_but_not_stored_wait_for_collect() {
+    let store: Store<u32> = Store::with_deferred_free(Some(100));
+    let log = Log::default();
+    store.insert(1, sound(10, &log)).unwrap();
+    let again = store.insert(1, sound(10, &log)).unwrap();
+    assert!(matches!(again, scriptorium_store::Inserted::Existing(_)));
+    drop(again);
+    assert_eq!(log.drops(), 0, "the discarded duplicate is not freed yet");
+
+    let refused = store.get_or_load(&2, || Ok::<_, Infallible>(sound(100, &log)));
+    assert!(matches!(
+        refused,
+        Err(scriptorium_store::LoadError::NoRoom(_))
+    ));
+    assert_eq!(log.drops(), 0, "nor the load that did not fit");
+
+    assert_eq!(store.collect(), 40 + 400);
+    assert_eq!(log.drops(), 2);
+    assert!(store.contains(&1));
+}

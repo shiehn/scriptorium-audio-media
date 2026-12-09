@@ -45,6 +45,9 @@ struct State<K> {
     /// With deferred freeing: bodies waiting for `collect`, and their sample
     /// bytes, which still count towards the limit.
     pending: Bodies,
+    /// With deferred freeing: sounds a method was given but did not store
+    /// (a key already taken, no room), waiting for `collect` too.
+    pending_sounds: Vec<Sound>,
     pending_bytes: u64,
 }
 
@@ -53,6 +56,8 @@ struct State<K> {
 struct Trash<'a, K> {
     bodies: Bodies,
     keys: Vec<K>,
+    /// Sounds given to a method and not stored.
+    sounds: Vec<Sound>,
     defer_to: Option<&'a Mutex<State<K>>>,
 }
 
@@ -61,6 +66,7 @@ impl<'a, K> Trash<'a, K> {
         Self {
             bodies: Bodies::new(),
             keys: Vec::new(),
+            sounds: Vec::new(),
             defer_to: store.deferred.then_some(&store.state),
         }
     }
@@ -69,11 +75,13 @@ impl<'a, K> Trash<'a, K> {
 impl<K> Drop for Trash<'_, K> {
     fn drop(&mut self) {
         if let Some(state) = self.defer_to
-            && !self.bodies.is_empty()
+            && !(self.bodies.is_empty() && self.sounds.is_empty())
         {
             let mut state = lock(state);
             state.pending_bytes += self.bodies.iter().map(|b| b.sound.bytes()).sum::<u64>();
+            state.pending_bytes += self.sounds.iter().map(Sound::bytes).sum::<u64>();
             state.pending.append(&mut self.bodies);
+            state.pending_sounds.append(&mut self.sounds);
         }
     }
 }
@@ -168,6 +176,7 @@ impl<K: Eq + Hash + Clone> Store<K> {
         let state = &mut *guard;
         state.table.unreserve(mem::take(reserved));
         if let Some(handle) = state.lookup(&key) {
+            trash.sounds.push(sound);
             return Ok(Inserted::Existing(handle));
         }
         if let Err(no_room) = state.make_room(sound.bytes(), &mut trash) {
@@ -264,6 +273,8 @@ impl<K: Eq + Hash + Clone> Ticket<'_, K> {
             }
             Err(error) => {
                 self.outcome = Outcome::NoRoom(error.no_room);
+                let mut trash = Trash::new(self.store);
+                trash.sounds.push(error.sound);
                 Err(error.no_room)
             }
         }
@@ -313,6 +324,7 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
                 limit,
                 dropped: 0,
                 pending: Bodies::new(),
+                pending_sounds: Vec::new(),
                 pending_bytes: 0,
             }),
             deferred,
@@ -476,6 +488,9 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
     /// Frees forgotten sounds that nobody holds, and orphans of dropped
     /// stores. Keeps sounds that are still stored. Returns the bytes freed.
     ///
+    /// With [`with_deferred_free`](Self::with_deferred_free), also frees the
+    /// sounds that earlier calls were given and did not store.
+    ///
     /// Most other methods do this too. A program that only calls
     /// [`get`](Self::get) should call this now and then.
     pub fn collect(&self) -> u64 {
@@ -483,11 +498,15 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
         let bodies = {
             let mut state = self.lock();
             let mut bodies = mem::take(&mut state.pending);
+            let sounds = mem::take(&mut state.pending_sounds);
             state.pending_bytes = 0;
             state.table.collect_into(&mut bodies);
-            bodies
+            (bodies, sounds)
         };
-        orphans + free(bodies)
+        let (bodies, sounds) = bodies;
+        let unstored: u64 = sounds.iter().map(Sound::bytes).sum();
+        drop(sounds);
+        orphans + free(bodies) + unstored
     }
 
     /// Current figures.
@@ -522,7 +541,8 @@ impl<K> fmt::Debug for Store<K> {
 pub enum Inserted {
     /// The new sound was stored.
     New(Handle),
-    /// The key was taken. This is the old sound; the new one was discarded.
+    /// The key was taken. This is the old sound; the new one was discarded
+    /// (with deferred freeing, it is freed by the next `collect`).
     Existing(Handle),
 }
 
