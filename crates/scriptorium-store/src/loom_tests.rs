@@ -25,6 +25,7 @@ std::thread_local! {
     static ACTIVE: Cell<Option<Mutant>> = const { Cell::new(None) };
     static AUDIO_FREES: Cell<u32> = const { Cell::new(0) };
     static LOST: Cell<u32> = const { Cell::new(0) };
+    static YIELD: Cell<bool> = const { Cell::new(false) };
 }
 
 // This one belongs to each loom thread.
@@ -185,10 +186,12 @@ fn drop_on_audio_thread(handle: Handle) -> JoinHandle<()> {
 }
 
 /// Loom 0.7 can miss orderings when one thread reads an atomic and another
-/// reads it and then writes it: it forgets the first read. A yield makes it
-/// try the steps that follow at every moment.
+/// reads it and then writes it: it forgets the first read. A yield here makes
+/// it find those, but can hide others. So `run` checks every model both ways.
 fn at_any_moment() {
-    loom::thread::yield_now();
+    if YIELD.get() {
+        loom::thread::yield_now();
+    }
 }
 
 /// With every handle gone, the table must be able to free everything.
@@ -261,22 +264,25 @@ fn store_dropped_during_last_drop() {
     finish(table);
 }
 
-/// Runs a model. Returns how often the audio thread freed memory, and how
-/// often a sound was lost.
+/// Runs a model, with and without yields. Returns how often the audio thread
+/// freed memory, and how often a sound was lost.
 fn run(mutant: Option<Mutant>, model: fn()) -> (u32, u32) {
     ACTIVE.set(mutant);
     AUDIO_FREES.set(0);
     LOST.set(0);
-    let mut builder = loom::model::Builder::new();
-    builder.preemption_bound = Some(4);
-    let orderings = StdArc::new(AtomicU64::new(0));
-    let count = StdArc::clone(&orderings);
-    builder.check(move || {
-        count.fetch_add(1, Relaxed);
-        model();
-    });
-    // A model that explores next to nothing proves nothing.
-    assert!(orderings.load(Relaxed) > 5);
+    for yields in [false, true] {
+        YIELD.set(yields);
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(4);
+        let orderings = StdArc::new(AtomicU64::new(0));
+        let count = StdArc::clone(&orderings);
+        builder.check(move || {
+            count.fetch_add(1, Relaxed);
+            model();
+        });
+        // A model that explores next to nothing proves nothing.
+        assert!(orderings.load(Relaxed) > 5);
+    }
     ACTIVE.set(None);
     (AUDIO_FREES.get(), LOST.get())
 }
