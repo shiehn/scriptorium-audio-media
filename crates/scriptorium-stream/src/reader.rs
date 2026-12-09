@@ -1,5 +1,6 @@
 //! The half for the audio thread.
 
+use crate::FadeCurve;
 use crate::fade;
 use crate::place::{Loop, OutOfRange, Place, check_loop, clip};
 use crate::shared::{CLOCK, Card, Kind, Lane, NONE, Shared, Words, kind};
@@ -61,6 +62,8 @@ pub struct Reader {
     info: Info,
     /// The fade length in frames.
     full: u32,
+    /// The shape of every fade.
+    curve: FadeCurve,
     /// The lane in use. The other one belongs to the feeder or is on offer.
     lane: usize,
     plan: Place,
@@ -87,11 +90,18 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn new(shared: Arc<Shared>, info: Info, full: u32, words: Words) -> Self {
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        info: Info,
+        full: u32,
+        curve: FadeCurve,
+        words: Words,
+    ) -> Self {
         Self {
             shared,
             info,
             full,
+            curve,
             lane: 0,
             plan: words.plan,
             len: words.plan.length(info.frames),
@@ -219,7 +229,15 @@ impl Reader {
             } else {
                 self.counters.faded_frames += 1;
             }
-            put(lane, outs, at + i, self.t + i as u64, k, self.full);
+            put(
+                lane,
+                outs,
+                at + i,
+                self.t + i as u64,
+                k,
+                self.full,
+                self.curve,
+            );
         }
         self.t += run as u64;
         (run, true)
@@ -237,6 +255,7 @@ impl Reader {
                 self.tail_t + i as u64,
                 self.k,
                 self.full,
+                self.curve,
             );
         }
         self.tail -= run as u32;
@@ -553,9 +572,17 @@ fn silence(outs: &mut [&mut [f32]], at: usize, run: usize) {
 }
 
 /// Plays one frame at level `k`. At full level there is no multiplication.
-fn put(lane: &Lane, outs: &mut [&mut [f32]], at: usize, time: u64, k: u32, full: u32) {
+fn put(
+    lane: &Lane,
+    outs: &mut [&mut [f32]],
+    at: usize,
+    time: u64,
+    k: u32,
+    full: u32,
+    curve: FadeCurve,
+) {
     let index = lane.index(time);
-    let gain = fade::gain(k, full);
+    let gain = fade::gain(k, full, curve);
     for (channel, out) in outs.iter_mut().enumerate() {
         let sample = lane.get(channel, index);
         out[at] = if k == full { sample } else { sample * gain };

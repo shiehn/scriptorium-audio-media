@@ -1,5 +1,6 @@
 //! Everything the two halves share. All of it is atomics.
 
+use crate::RingMemory;
 use crate::place::{Loop, Place};
 use crate::sync::{AtomicBool, AtomicU32, AtomicU64, Mutant, Ordering, fence, mutant};
 use Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -15,9 +16,14 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    #[cfg(all(loom, test))]
     pub fn new(channels: usize, cap: usize) -> Self {
+        Self::with_lanes([Lane::new(channels, cap), Lane::new(channels, cap)])
+    }
+
+    pub fn with_lanes(lanes: [Lane; 2]) -> Self {
         Self {
-            lanes: [Lane::new(channels, cap), Lane::new(channels, cap)],
+            lanes,
             offer: Offer::new(),
             report: Report::new(),
             load_fault: AtomicU64::new(0),
@@ -42,7 +48,7 @@ pub(crate) struct Card {
 /// A ring of samples, indexed by plan time. Only the feeder writes it.
 pub(crate) struct Lane {
     cap: usize,
-    slots: Box<[AtomicU32]>,
+    slots: Box<dyn RingMemory>,
     written: AtomicU64,
     /// A fault code. The fault lies at time `written`.
     pub fault: AtomicU64,
@@ -50,10 +56,18 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
+    #[cfg(all(loom, test))]
     pub fn new(channels: usize, cap: usize) -> Self {
+        let slots: Box<[AtomicU32]> = (0..channels * cap).map(|_| AtomicU32::new(0)).collect();
+        Self::with_memory(Box::new(slots), cap)
+    }
+
+    /// A lane over memory the app provides, which holds at least
+    /// `channels * cap` slots.
+    pub fn with_memory(slots: Box<dyn RingMemory>, cap: usize) -> Self {
         Self {
             cap,
-            slots: (0..channels * cap).map(|_| AtomicU32::new(0)).collect(),
+            slots,
             written: AtomicU64::new(0),
             fault: AtomicU64::new(0),
             card: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -69,7 +83,7 @@ impl Lane {
     }
 
     fn row(&self, channel: usize) -> &[AtomicU32] {
-        &self.slots[channel * self.cap..][..self.cap]
+        &self.slots.slots()[channel * self.cap..][..self.cap]
     }
 
     /// Feeder: writes samples from `time` on. They count once published.

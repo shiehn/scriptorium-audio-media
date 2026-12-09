@@ -57,6 +57,7 @@ fn open(source: Ramp, start: Place) -> (Reader, Feeder<Ramp>) {
         Config {
             seconds: 0.1,
             start,
+            ..Config::default()
         },
     )
     .unwrap()
@@ -388,7 +389,8 @@ fn odd_buffers_and_bad_places_are_harmless() {
                 ramp(9, 1),
                 Config {
                     seconds,
-                    start: at(0)
+                    start: at(0),
+                    ..Config::default()
                 }
             )
             .is_err()
@@ -442,4 +444,107 @@ fn a_slot_is_reused_only_after_it_was_played() {
         next += n as u64;
     }
     assert!(next > 2000, "only {next} frames were checked");
+}
+
+/// A fade of any length and a straight curve: an unprepared seek fades out and back in through
+/// exactly those levels.
+#[test]
+fn the_fade_length_and_curve_can_be_chosen() {
+    const L: usize = 7;
+    let config = Config {
+        seconds: 0.1,
+        start: at(0),
+        fade: Fade {
+            frames: Some(L as u32),
+            curve: FadeCurve::Linear,
+        },
+    };
+    let (mut reader, mut feeder) = stream(ramp(1000, 16), config).unwrap();
+    play(&mut reader, &mut feeder, 10);
+    assert_eq!(reader.seek(at(500)), Ok(Seek::Loading));
+    let heard = take(&mut reader, L + 2);
+    for (i, &(a, g)) in heard.iter().enumerate() {
+        let want = (L - 1).saturating_sub(i) as f32 / L as f32;
+        assert_eq!(g, want, "fading out, frame {i}");
+        assert_eq!(a, (10 + i + 1) as f32 * g);
+    }
+    fill_all(&mut feeder);
+    let heard = take(&mut reader, L + 2);
+    for (i, &(_, g)) in heard.iter().enumerate() {
+        assert_eq!(g, (i + 1).min(L) as f32 / L as f32, "fading in, frame {i}");
+    }
+}
+
+#[test]
+fn a_fade_out_of_range_is_refused() {
+    for frames in [0, 65_537] {
+        let config = Config {
+            fade: Fade {
+                frames: Some(frames),
+                curve: FadeCurve::Smooth,
+            },
+            ..Config::default()
+        };
+        assert!(stream(ramp(9, 1), config).is_err(), "{frames}");
+    }
+}
+
+/// Memory the app provides: the stream plays from it, asks for the right size, refuses memory that
+/// is too small, and drops it with the stream, not before.
+#[test]
+fn the_lanes_can_live_in_memory_the_app_provides() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    struct Mine {
+        slots: Box<[AtomicU32]>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl RingMemory for Mine {
+        fn slots(&self) -> &[AtomicU32] {
+            &self.slots
+        }
+    }
+    impl Drop for Mine {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let config = Config {
+        seconds: 0.1,
+        start: at(0),
+        ..Config::default()
+    };
+    let (d, a) = (Arc::clone(&drops), Arc::clone(&asked));
+    let (mut reader, mut feeder) = stream_in(ramp(1000, 16), config, move |n| {
+        a.store(n, Ordering::SeqCst);
+        Mine {
+            slots: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            drops: Arc::clone(&d),
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2 * 100,
+        "two channels of 0.1 s at 1 kHz"
+    );
+    assert_eq!(play(&mut reader, &mut feeder, 300), exact(0..300));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(reader);
+    drop(feeder);
+    collect();
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        2,
+        "both lanes, with the stream"
+    );
+
+    let small = stream_in(ramp(1000, 16), config, |n| -> Box<[AtomicU32]> {
+        (0..n - 1).map(|_| AtomicU32::new(0)).collect()
+    });
+    assert!(small.is_err(), "memory one slot short is refused");
 }

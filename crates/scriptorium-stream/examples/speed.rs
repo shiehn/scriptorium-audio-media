@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             Config {
                 seconds,
                 start: Place::default(),
+                ..Config::default()
             },
         )?)
     };

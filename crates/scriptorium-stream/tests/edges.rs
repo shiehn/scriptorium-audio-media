@@ -223,6 +223,7 @@ fn far(frames: u64, start: Place) -> Option<[Vec<f32>; 2]> {
     let config = Config {
         seconds: 0.1,
         start,
+        ..Config::default()
     };
     let (mut reader, mut feeder) = stream(Far { frames }, config).ok()?;
     while feeder.need().again == Again::Now {

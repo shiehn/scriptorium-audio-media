@@ -29,9 +29,12 @@ pub(crate) fn next(k: u32, hand: u64, full: u32, all: bool, leaving: bool) -> u3
 }
 
 /// The gain at level `k`: a smooth step from 0 to 1.
-pub(crate) fn gain(k: u32, full: u32) -> f32 {
+pub(crate) fn gain(k: u32, full: u32, curve: crate::FadeCurve) -> f32 {
     let g = k as f32 / full as f32;
-    g * g * (3.0 - 2.0 * g)
+    match curve {
+        crate::FadeCurve::Smooth => g * g * (3.0 - 2.0 * g),
+        crate::FadeCurve::Linear => g,
+    }
 }
 
 #[cfg(all(test, not(loom)))]
@@ -72,7 +75,10 @@ mod tests {
     #[test]
     fn the_end_of_the_file_is_not_faded() {
         assert_eq!(next(F, 1, F, true, false), F);
-        assert_eq!(gain(F, F), 1.0);
-        assert_eq!(gain(0, F), 0.0);
+        for curve in [crate::FadeCurve::Smooth, crate::FadeCurve::Linear] {
+            assert_eq!(gain(F, F, curve), 1.0);
+            assert_eq!(gain(0, F, curve), 0.0);
+        }
+        assert_eq!(gain(1, F, crate::FadeCurve::Linear), 0.25);
     }
 }

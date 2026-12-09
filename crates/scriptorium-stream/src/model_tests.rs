@@ -113,7 +113,7 @@ impl Model {
         let in_tail = tail > 0 && !took;
         let heard = if in_tail { self.old.0 } else { self.frame };
         let k = (0..=F)
-            .find(|&k| fade::gain(k, F) == b)
+            .find(|&k| fade::gain(k, F, crate::FadeCurve::Smooth) == b)
             .expect("not a gain");
         if heard == FRAMES {
             assert_eq!(k, 0, "sound after the end");
