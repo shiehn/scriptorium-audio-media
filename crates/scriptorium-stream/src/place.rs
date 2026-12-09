@@ -62,12 +62,12 @@ impl Place {
 
     /// The file frame at time `t` of this plan.
     pub(crate) fn frame_at(&self, t: u64) -> u64 {
-        let x = self.frame.saturating_add(t);
+        // Counted from the loop's end, so that nothing overflows near the top of `u64`.
         match self.looped {
-            Some(l) if self.frame < l.end && x >= l.end => {
-                l.start + (x - l.start) % (l.end - l.start)
+            Some(l) if self.frame < l.end && t >= l.end - self.frame => {
+                l.start + (t - (l.end - self.frame)) % (l.end - l.start)
             }
-            _ => x,
+            _ => self.frame.saturating_add(t),
         }
     }
 
@@ -119,5 +119,38 @@ mod tests {
         assert_eq!(at(5, 4), 9, "a start at the loop's end plays on");
         assert_eq!(Place { frame: 5, looped }.length(9), 4);
         assert_eq!(Loop::new(4, 4), None);
+    }
+
+    #[test]
+    fn loops_at_the_top_of_u64_follow_their_loop() {
+        let (start, end) = (u64::MAX - 5, u64::MAX - 2);
+        let looped = Loop::new(start, end);
+        let heard: Vec<u64> = (0..9)
+            .map(|t| {
+                Place {
+                    frame: start - 2,
+                    looped,
+                }
+                .frame_at(t)
+            })
+            .collect();
+        let want = [
+            start - 2,
+            start - 1,
+            start,
+            start + 1,
+            start + 2,
+            start,
+            start + 1,
+            start + 2,
+            start,
+        ];
+        assert_eq!(heard, want);
+        let late = Place {
+            frame: start,
+            looped,
+        }
+        .frame_at(u64::MAX - 1);
+        assert_eq!(late, start + 2, "whole rounds of the 3-frame loop leave 2");
     }
 }

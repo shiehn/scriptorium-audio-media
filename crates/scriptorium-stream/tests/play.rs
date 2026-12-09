@@ -414,3 +414,32 @@ fn the_emptiest_stream_is_served_first() {
     assert_eq!(next_up([needs[2]]), Next::Wait(Duration::from_millis(3)));
     assert_eq!(next_up([]), Next::Wait(Duration::from_millis(10)));
 }
+
+/// The feeder reuses a slot only after the reader has played it: a reader that
+/// stops while the feeder runs on, then reads in odd sizes up to the lane less
+/// its fade reserve, hears every frame.
+#[test]
+fn a_slot_is_reused_only_after_it_was_played() {
+    let (mut reader, mut feeder) = open(ramp(5000, 13), at(0));
+    let mut next = 0u64;
+    for size in [1, 7, 29, 40, 3, 31, 2, 37, 17, 11]
+        .into_iter()
+        .cycle()
+        .take(400)
+    {
+        for _ in 0..50 {
+            let _ = feeder.fill();
+        }
+        if next >= 5000 {
+            break;
+        }
+        let n = size.min((5000 - next) as usize);
+        let heard = take(&mut reader, n);
+        if next == 0 && heard[0] == (0.0, 0.0) {
+            continue; // still loading
+        }
+        assert_eq!(heard, exact(next..next + n as u64), "frames from {next}");
+        next += n as u64;
+    }
+    assert!(next > 2000, "only {next} frames were checked");
+}
