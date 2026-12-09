@@ -66,12 +66,15 @@ pub(crate) struct Lane {
     cap: usize,
     slots: Box<dyn RingMemory>,
     written: AtomicU64,
-    /// A fault code, or 0. The fault lies at `fault_frame`, or at time
-    /// `written` if that is `NO_FRAME`.
+    /// A fault code, or 0. The fault lies at `fault_frame` or at `fault_time`,
+    /// whichever comes first, or at time `written` if both are `NO_FRAME`.
     pub fault: AtomicU64,
     /// The first bad frame of the file. Only the feeder writes it, and only
     /// ever lowers it until the lane is reset or the fault is cleared.
     fault_frame: AtomicU64,
+    /// The first bad plan time of this lane. Only the feeder writes it, and
+    /// only ever lowers it until the lane is reset or the fault is cleared.
+    fault_time: AtomicU64,
     card: [AtomicU64; 5],
 }
 
@@ -91,6 +94,7 @@ impl Lane {
             written: AtomicU64::new(0),
             fault: AtomicU64::new(0),
             fault_frame: AtomicU64::new(NO_FRAME),
+            fault_time: AtomicU64::new(NO_FRAME),
             card: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -174,18 +178,43 @@ impl Lane {
         }
     }
 
-    /// Reader: the fault code, or 0, and the first bad file frame, or
-    /// `NO_FRAME`. Load it before `written`, which is final once a fault is
-    /// seen.
-    pub fn fault_view(&self) -> (u64, u64) {
+    /// Feeder: everything from plan time `time` on is bad, in this lane's
+    /// plan. As with [`mark_fault`](Self::mark_fault), a lower time replaces a
+    /// higher one, and the time is stored before the code.
+    pub fn mark_fault_time(&self, time: u64, code: u64) {
+        if mutant(Mutant::FaultTimeLate) {
+            self.fault.store(code, Release);
+            self.lower_fault_time(time);
+            return;
+        }
+        self.lower_fault_time(time);
+        self.fault.store(code, Release);
+    }
+
+    fn lower_fault_time(&self, time: u64) {
+        // Only the feeder writes it, so a load and a store are enough.
+        if time < self.fault_time.load(Relaxed) {
+            self.fault_time.store(time, Relaxed);
+        }
+    }
+
+    /// Reader: the fault code, or 0, the first bad file frame, or `NO_FRAME`,
+    /// and the first bad plan time, or `NO_FRAME`. Load it before `written`,
+    /// which is final once a fault is seen.
+    pub fn fault_view(&self) -> (u64, u64, u64) {
         let code = self.fault.load(Acquire);
-        (code, self.fault_frame.load(Relaxed))
+        (
+            code,
+            self.fault_frame.load(Relaxed),
+            self.fault_time.load(Relaxed),
+        )
     }
 
     /// Feeder: forgets the fault, for `retry`.
     pub fn clear_fault(&self) {
         self.fault.store(0, Release);
         self.fault_frame.store(NO_FRAME, Relaxed);
+        self.fault_time.store(NO_FRAME, Relaxed);
     }
 
     /// Feeder: prepares the lane for another plan. The lane must not be
@@ -201,6 +230,7 @@ impl Lane {
         }
         self.fault.store(0, Relaxed);
         self.fault_frame.store(NO_FRAME, Relaxed);
+        self.fault_time.store(NO_FRAME, Relaxed);
         self.written.store(written, Relaxed);
     }
 

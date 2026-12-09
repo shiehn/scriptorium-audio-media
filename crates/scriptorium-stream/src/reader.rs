@@ -802,13 +802,20 @@ impl Reader {
     /// What lane `index` holds for `plan` from time `t` on.
     fn view_lane(&self, index: usize, plan: Place, t: u64) -> View {
         let lane = &self.shared.lanes[index];
-        let (code, frame) = lane.fault_view();
+        let (code, frame, time) = lane.fault_view();
         let fault = Fault::from_code(code).or_else(|| self.gone());
         // After the fault, so that `written` is final if there is one.
         let written = lane.written();
         let bad = match fault {
             None => u64::MAX,
-            Some(_) if code != 0 && frame != NO_FRAME => plan.bad_from(frame, t),
+            Some(_) if code != 0 && (frame != NO_FRAME || time != NO_FRAME) => {
+                let at_frame = if frame == NO_FRAME {
+                    u64::MAX
+                } else {
+                    plan.bad_from(frame, t)
+                };
+                at_frame.min(time)
+            }
             Some(_) => written,
         };
         View {

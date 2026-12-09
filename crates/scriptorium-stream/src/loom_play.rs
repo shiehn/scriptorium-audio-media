@@ -471,7 +471,7 @@ fn fault_frame(yield_after: bool) {
         let mut problems = Vec::new();
         let mut last = NO_FRAME;
         for _ in 0..2 {
-            let (seen, frame) = lane.fault_view();
+            let (seen, frame, _) = lane.fault_view();
             let written = lane.written();
             if seen != 0 {
                 if frame != 3 && frame != 1 {
@@ -510,6 +510,64 @@ fn a_fault_frame_comes_with_its_code() {
 #[test]
 fn a_fault_frame_catches_a_late_frame() {
     catches(fault_frame, Mutant::FaultFrameLate, FAULT_BOUND);
+}
+
+// ---------- A fault at a known time ----------
+
+/// As [`fault_frame`], for a fault at a plan time: the feeder marks time 3,
+/// then lowers it to 1. Whenever the reader sees a code, the time is one of
+/// those marked and never rises, and `written` is final.
+fn fault_time(yield_after: bool) {
+    let lane = Arc::new(Lane::new(1, 4));
+    let code = Fault::Read.code();
+    let feeder_lane = Arc::clone(&lane);
+
+    let r = thread::spawn(move || {
+        let mut problems = Vec::new();
+        let mut last = NO_FRAME;
+        for _ in 0..2 {
+            let (seen, frame, time) = lane.fault_view();
+            let written = lane.written();
+            if seen != 0 {
+                if frame != NO_FRAME {
+                    problems.push(format!("a frame {frame} for a fault at a time"));
+                }
+                if time != 3 && time != 1 {
+                    problems.push(format!("code {seen} with time {time}"));
+                }
+                if time > last {
+                    problems.push(format!("the time rose from {last} to {time}"));
+                }
+                if written != 3 {
+                    problems.push(format!("a fault with written at {written}"));
+                }
+                last = time;
+            }
+        }
+        problems
+    });
+    let f = thread::spawn(move || {
+        feeder_lane.write(0, 0, &[value(0), value(1), value(2)]);
+        feeder_lane.publish(3);
+        feeder_lane.mark_fault_time(3, code);
+        feeder_lane.mark_fault_time(1, code);
+    });
+    if yield_after {
+        thread::yield_now();
+    }
+    let problems = r.join().unwrap();
+    f.join().unwrap();
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn a_fault_time_comes_with_its_code() {
+    holds(fault_time, FAULT_BOUND);
+}
+
+#[test]
+fn a_fault_time_catches_a_late_time() {
+    catches(fault_time, Mutant::FaultTimeLate, FAULT_BOUND);
 }
 
 /// Frames 0 to 3 are loaded, and the reader plays frame 0. Then

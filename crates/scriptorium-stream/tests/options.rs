@@ -765,3 +765,72 @@ fn every_combination_plays_seeks_and_follows_the_feeder() {
         }
     }
 }
+
+/// A fault at a time names one moment of one pass of a loop: the frames at the same place in
+/// earlier passes, and before it in its own pass, still play, and loaded frames past it never
+/// do. `fault_at` of the same file frame would have stopped the first pass instead.
+#[test]
+fn fault_at_clock_stops_one_pass_of_a_loop() {
+    let looped = Loop::new(10, 40);
+    let mut cfg = config(app());
+    cfg.start = Place { frame: 10, looped };
+    let (mut reader, mut feeder) = stream(Ramp::new(1), cfg).unwrap();
+    fill_clean(&mut feeder);
+    // Time 70 is file frame 10 + 70 % 30 = 20, in the third pass. Frames up to time 100 are loaded.
+    feeder.fault_at_clock(80, Fault::Read);
+    feeder.fault_at_clock(70, Fault::Read); // lowers 80
+    feeder.fault_at_clock(75, Fault::Read); // changes nothing
+    fill_clean(&mut feeder);
+    let at = |t: u64| value(10 + t % 30);
+    let mut heard = Vec::new();
+    for _ in 0..8 {
+        heard.extend(block(&mut reader, 8));
+    }
+    assert_eq!(reader.counters().faults, 0, "not reached by time 64");
+    heard.extend(block(&mut reader, 8));
+    assert_eq!(reader.counters().faults, 1);
+    // Times 0 to 63 play in full, file frame 20 included at times 10 and 40. The block at 64
+    // has only 6 frames before the fault, so it fades out over the last 4 of them.
+    let fade = fade_out(1.0, 70, u64::from(F));
+    let want: Vec<f32> = (0..72)
+        .map(|t| {
+            let g = fade(t);
+            if g >= 1.0 {
+                at(t)
+            } else if g > 0.0 {
+                at(t) * g
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    assert_heard(&heard, &want);
+    assert_heard(&block(&mut reader, 8), &[0.0; 8]);
+    assert_eq!(reader.state(), State::Failed(Fault::Read));
+
+    feeder.retry();
+    fill_clean(&mut feeder);
+    assert_eq!(reader.seek(Place { frame: 10, looped }), Ok(Seek::Loading));
+    fill_clean(&mut feeder);
+    assert_heard(&block(&mut reader, 8), &(0..8).map(at).collect::<Vec<_>>());
+}
+
+/// Nothing at or past a fault's time is loaded, and a later, higher time does not raise the
+/// limit. After `retry`, with nothing loaded since, the reader goes late at the fault.
+#[test]
+fn fault_at_clock_loads_nothing_from_its_time_on() {
+    let (mut reader, mut feeder) = open(app());
+    feeder.fault_at_clock(30, Fault::Read);
+    feeder.fault_at_clock(50, Fault::Read); // changes nothing
+    fill_clean(&mut feeder);
+    feeder.retry();
+    let mut heard = Vec::new();
+    for _ in 0..4 {
+        heard.extend(block(&mut reader, 8));
+    }
+    // Times 0 to 23 play in full; the block at 24 has 6 loaded frames and fades out over the
+    // last 4 as a late block, ending at 30; then silence.
+    assert_heard(&heard, &shaped(0, 0..32, fade_out(1.0, 30, u64::from(F))));
+    assert_eq!(reader.counters().faults, 0, "retry forgot the fault");
+    assert!(reader.counters().late_blocks > 0);
+}

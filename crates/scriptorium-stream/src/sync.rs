@@ -32,6 +32,8 @@ pub(crate) enum Mutant {
     ResetDuringTail,
     /// The feeder stores a fault's code before its frame.
     FaultFrameLate,
+    /// The feeder stores a fault's code before its time.
+    FaultTimeLate,
     /// The reader adopts the feeder's request again at every block.
     RequestTwice,
 }

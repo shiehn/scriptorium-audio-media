@@ -12,6 +12,8 @@ Scriptorium is pre-1.0: a minor release may change the public API. Each such cha
   `StreamError::FaultAt`). The defaults keep the earlier behaviour exactly.
 - `scriptorium-stream`: the counters `late_blocks`, `silenced_frames` and `faults`; `Feeder::hold`, `Reader::clock`,
   `is_ready_for` and `try_set_loop`.
+- `scriptorium-stream`: `Feeder::fault_at_clock`, a fault at a moment of play rather than at a frame of the file. In a
+  loop it stops one pass, where `fault_at` stops every pass that reaches the frame.
 
 ### Changed
 

@@ -145,6 +145,9 @@ pub struct Feeder<S: Frames> {
     hold: Option<u64>,
     /// The lowest known bad frame of the file, and what is wrong with it.
     bad: Option<(u64, Fault)>,
+    /// The lowest known bad plan time, counted in each lane's plan, and what
+    /// is wrong there.
+    bad_time: Option<(u64, Fault)>,
     /// One lane: the serial of the last request sent to the reader.
     requests: u64,
     /// Tests: keep the old snapshot.
@@ -181,6 +184,7 @@ impl<S: Frames> Feeder<S> {
             play: Play::default(),
             hold: None,
             bad: None,
+            bad_time: None,
             requests: 0,
             #[cfg(test)]
             stale: false,
@@ -323,6 +327,31 @@ impl<S: Frames> Feeder<S> {
         Ok(())
     }
 
+    /// Reports a fault at a time: nothing from plan time `clock` on is
+    /// played.
+    ///
+    /// Plan time counts as for [`hold`](Self::hold): for the place that the
+    /// reader plays or waits for, it is [`Reader::clock`](crate::Reader::clock).
+    /// Unlike [`fault_at`](Self::fault_at), which names a frame of the file and
+    /// so every later pass of a loop that reaches it, this names one moment:
+    /// in a loop, frames before it in the same pass still play, and the
+    /// frames at the same place in earlier passes are not touched.
+    ///
+    /// Otherwise it acts as `fault_at` does. The reader fades out before the
+    /// fault where it can, and plays nothing from it on, even frames already
+    /// loaded. Nothing from it on is loaded. A lower time replaces a higher
+    /// one. [`retry`](Self::retry) forgets it.
+    pub fn fault_at_clock(&mut self, clock: u64, fault: Fault) {
+        if self.bad_time.is_some_and(|(known, _)| known <= clock) {
+            return;
+        }
+        self.bad_time = Some((clock, fault));
+        let count = self.lane_count();
+        for lane in &self.shared.lanes[..count] {
+            lane.mark_fault_time(clock, fault.code());
+        }
+    }
+
     /// Loads nothing at or beyond plan time `until`. `None` removes the limit.
     /// For tests and rationed loading.
     ///
@@ -345,9 +374,11 @@ impl<S: Frames> Feeder<S> {
         self.hold = until;
     }
 
-    /// Tries again after an error. This also forgets faults at known frames.
+    /// Tries again after an error. This also forgets faults at known frames
+    /// and times.
     pub fn retry(&mut self) {
         self.bad = None;
+        self.bad_time = None;
         self.shared.load_fault.store(0, Ordering::Release);
         let count = self.lane_count();
         for (lane, shared) in self.lanes.iter_mut().zip(&self.shared.lanes).take(count) {
@@ -551,14 +582,15 @@ impl<S: Frames> Feeder<S> {
         }
     }
 
-    /// The first plan time from `next` on that must not be loaded: a hold, or
-    /// a known bad frame.
+    /// The first plan time from `next` on that must not be loaded: a hold, a
+    /// known bad frame or a known bad time.
     fn limit(&self, lane: &LaneInfo, next: u64) -> u64 {
         let held = self.hold.unwrap_or(u64::MAX);
         let bad = self
             .bad
             .map_or(u64::MAX, |(frame, _)| lane.plan.bad_from(frame, next));
-        held.min(bad)
+        let bad_time = self.bad_time.map_or(u64::MAX, |(time, _)| time);
+        held.min(bad).min(bad_time)
     }
 
     /// The lane's next frame to load is bad, so nothing more can be loaded.
@@ -567,6 +599,7 @@ impl<S: Frames> Feeder<S> {
         let next = lane.next();
         self.bad
             .is_some_and(|(frame, _)| lane.plan.bad_from(frame, next) <= next)
+            || self.bad_time.is_some_and(|(time, _)| time <= next)
     }
 
     // ---------- The spare lane ----------
@@ -677,6 +710,9 @@ impl<S: Frames> Feeder<S> {
         shared.reset(&Card { plan, cmd, at }, clock);
         if let Some((frame, fault)) = self.bad {
             shared.mark_fault(frame, fault.code());
+        }
+        if let Some((time, fault)) = self.bad_time {
+            shared.mark_fault_time(time, fault.code());
         }
         self.job = Some(Job {
             goal,
