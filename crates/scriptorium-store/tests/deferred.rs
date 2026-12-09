@@ -18,6 +18,7 @@ impl Log {
     fn drops(&self) -> usize {
         self.drops.load(Ordering::SeqCst)
     }
+    #[cfg_attr(target_family = "wasm", allow(dead_code))] // read only by the threaded test
     fn on(&self) -> Option<ThreadId> {
         *self.on.lock().unwrap()
     }
@@ -37,7 +38,16 @@ impl Storage for Tracked {
 impl Drop for Tracked {
     fn drop(&mut self) {
         self.log.drops.fetch_add(1, Ordering::SeqCst);
-        *self.log.on.lock().unwrap() = Some(thread::current().id());
+        *self.log.on.lock().unwrap() = here();
+    }
+}
+
+/// The current thread, where there are threads. The web build has none.
+fn here() -> Option<ThreadId> {
+    if cfg!(target_family = "wasm") {
+        None
+    } else {
+        Some(thread::current().id())
     }
 }
 
@@ -72,6 +82,7 @@ fn methods_never_free_only_collect_does() {
 }
 
 #[test]
+#[cfg(not(target_family = "wasm"))] // needs threads
 fn memory_is_freed_on_the_collecting_thread() {
     let store = Arc::new(Store::<&str>::with_deferred_free(None));
     let log = Log::default();

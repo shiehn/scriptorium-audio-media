@@ -22,7 +22,16 @@ impl Storage for Tracked {
 impl Drop for Tracked {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::SeqCst);
-        *self.dropped_on.lock().unwrap() = Some(thread::current().id());
+        *self.dropped_on.lock().unwrap() = here();
+    }
+}
+
+/// The current thread, where there are threads. The web build has none.
+fn here() -> Option<ThreadId> {
+    if cfg!(target_family = "wasm") {
+        None
+    } else {
+        Some(thread::current().id())
     }
 }
 
@@ -71,6 +80,7 @@ fn a_refused_sound_drops_its_storage_at_once() {
 /// The last handle goes on another thread; the storage is dropped by the store, on the thread that
 /// collects, never on the one that dropped the handle.
 #[test]
+#[cfg(not(target_family = "wasm"))] // needs threads
 fn storage_is_dropped_where_the_store_frees_it() {
     let store: Store<&str> = Store::new(None);
     let (t, drops, on) = tracked(&[0.5; 64]);
