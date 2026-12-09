@@ -184,8 +184,9 @@ fn drop_on_audio_thread(handle: Handle) -> JoinHandle<()> {
     })
 }
 
-/// Loom does not move the main thread's first steps after a `spawn` to other
-/// places in the order. A yield makes it try them all.
+/// Loom 0.7 can miss orderings when one thread reads an atomic and another
+/// reads it and then writes it: it forgets the first read. A yield makes it
+/// try the steps that follow at every moment.
 fn at_any_moment() {
     loom::thread::yield_now();
 }

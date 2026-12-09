@@ -51,7 +51,9 @@ impl Returns {
 
     /// Lock-free, not wait-free.
     fn push(&self, slot: u32, next: &AtomicU32) {
-        let mut head = self.head.load(Relaxed);
+        // The list is usually empty. A wrong guess costs one more try. Guessing
+        // instead of reading also lets loom see every race with `take`.
+        let mut head = NIL;
         loop {
             next.store(head, Relaxed);
             if mutant(Mutant::LosePush) {
