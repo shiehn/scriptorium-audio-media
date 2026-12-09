@@ -2,12 +2,12 @@
 
 # Scriptorium
 
-**Audio files in and out, starting with WAV and AIFF decoding.**
+**Audio files in and out: reads WAV and AIFF, writes WAV.**
 
 Scriptorium is part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio
 applications and DAWs.
 
-**Status: early. Decoding works. Everything else is planned.** It is not on crates.io, and the interface may change.
+**Status: early. Reading WAV and AIFF and writing WAV work. Everything else is planned.** It is not on crates.io, and the interface may change.
 
 **Documentation:** [signalsandsorcery.com/components/scriptorium-audio-media](https://signalsandsorcery.com/components/scriptorium-audio-media/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -28,8 +28,26 @@ let left: &[f32] = sound.channel(0);
 
 From a clone, `cargo run -p scriptorium-codec --example wav_info -- song.wav` describes a file.
 
-`scriptorium-codec` takes bytes and gives samples. It opens no files and starts no threads, so it also works in a web page.
+`scriptorium-codec` works on bytes and samples. It opens no files and starts no threads, so it also works in a web page.
 It has no dependencies and no unsafe code. For files too large for memory, use `parse_header` with `DataDecoder`.
+
+## Write a WAV file
+
+```rust
+use scriptorium_codec::{SampleFormat, decode, encode_wav};
+
+let left = [0.0_f32, 0.5, -0.5];
+let right = [0.25_f32, 0.0, 1.0];
+let file = encode_wav(&[left, right], 48_000, SampleFormat::I24)?; // bytes, ready to save
+
+assert_eq!(decode(&file, 2)?.channel(0), left);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- **8, 16 and 24-bit, or 32-bit float,** with 1 to 8 channels. Whole numbers are rounded to the nearest value, without dither.
+- **Recordings:** `WavStream` writes a file whose length isn't known yet. Its header can be updated as you go, so a crash
+  loses little.
+- **Over 4 GB,** the file becomes RF64 by itself. The sound already written never moves.
 
 ## What it reads
 
@@ -47,18 +65,23 @@ It has no dependencies and no unsafe code. For files too large for memory, use `
 
 ## Tested
 
-- The tests check every 8, 16 and 24-bit WAV sample value.
+- The tests check every 8, 16 and 24-bit WAV sample value, and that each one survives being read and written again.
 - A fuzz target checks that no file makes the decoder crash, and that its three ways of decoding agree. With
   [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and nightly Rust: `cargo +nightly fuzz run decode`.
-- Tests pass on macOS (Apple silicon), Linux and Windows (x86-64). It builds for web (wasm32), Android and iOS, but has not
-  been run there yet.
+- Tests pass on macOS (Apple silicon), Linux and Windows (x86-64), and on the web (wasm32) in headless Chrome. It builds for
+  Android and iOS, but has not been run there yet.
+- With [Node](https://nodejs.org) and Chrome, `node tools/web-test.mjs --lib --tests` runs the web tests.
 
-**Speed** on an Intel i7-7700 in 512-frame stereo blocks: 2.0 ns per frame for 32-bit float, 2.2 for 16-bit and 3.2 for
-24-bit. Stereo integer files can be made faster, and that is on the list.
+**Speed** on an Intel i7-7700 in 512-frame stereo blocks, in ns per frame:
+
+| | 16-bit | 24-bit | 32-bit float |
+|---|---|---|---|
+| Read | 2.2 | 3.2 | 2.0 |
+| Write | 1.2 | 2.5 | 0.4 |
 
 ## Planned
 
-A WAV writer, a shared sample store, streaming from disk and crash-safe recording. No dates yet.
+A shared sample store, streaming from disk and crash-safe recording to files. No dates yet.
 
 ## The Signals & Sorcery components
 
@@ -74,8 +97,8 @@ replaced by another crate or by your own code.
 | [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/shiehn/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation | Available (0.4, macOS) |
 | [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/shiehn/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters | Planned |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/shiehn/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph | Planned |
-| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, starting with a limiter | Early: the limiter works |
-| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Early: WAV and AIFF decoding works |
+| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, starting with a limiter and a compressor | Early: the limiter and compressor work |
+| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Early: reads WAV and AIFF, writes WAV |
 | [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/shiehn/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store | Planned |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/shiehn/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches | Planned |
 | [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/shiehn/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol | Planned |

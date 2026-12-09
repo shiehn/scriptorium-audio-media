@@ -1,6 +1,6 @@
 [package]
 name = "scriptorium-codec"
-description = "WAV, RF64 and AIFF decoding: bytes in, f32 samples out, with no dependencies and no unsafe code"
+description = "Reads WAV, RF64 and AIFF and writes WAV, on plain bytes and f32 samples, with no dependencies and no unsafe code"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

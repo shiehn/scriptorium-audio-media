@@ -1,12 +1,17 @@
-//! WAV (RIFF, RF64, BW64), AIFF and AIFF-C decoding: bytes in, planar `f32` samples out.
+//! Reads WAV (RIFF, RF64, BW64), AIFF and AIFF-C, and writes WAV. Bytes and planar `f32` samples only: no files.
 //!
 //! [`decode`] takes a whole file in memory. For larger files, [`parse_header`] finds the sound data, then
 //! [`DataDecoder`] (pieces of any size) or [`decode_frames`] (whole frames) converts it.
+//!
+//! [`encode_wav`] makes a whole WAV file in memory, and [`WavStream`] writes one as it grows.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use std::fmt;
 use std::io::ErrorKind;
+
+mod wav_write;
+pub use wav_write::{EncodeError, SampleFormat, WavHeader, WavStream, encode_wav};
 
 /// The most channels a file may have.
 pub const MAX_CHANNELS: u16 = 8;
