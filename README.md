@@ -48,10 +48,10 @@ It has no dependencies and no unsafe code. For files too large for memory, use `
 ## Tested
 
 - The tests check every 8, 16 and 24-bit WAV sample value.
-- 2.8 million fuzzed inputs, run with AddressSanitizer before this code moved here, found no crash. The fuzz target is not
-  in this repository yet.
-- Tests pass on Linux (x86-64). The same decoder also passes its tests on macOS (Apple silicon). It builds for Windows, web
-  (wasm32), Android and iOS, but has not been run there yet.
+- A fuzz target checks that no file makes the decoder crash, and that its three ways of decoding agree. With
+  [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and nightly Rust: `cargo +nightly fuzz run decode`.
+- Tests pass on macOS (Apple silicon), Linux and Windows (x86-64). It builds for web (wasm32), Android and iOS, but has not
+  been run there yet.
 
 **Speed** on an Intel i7-7700 in 512-frame stereo blocks: 2.0 ns per frame for 32-bit float, 2.2 for 16-bit and 3.2 for
 24-bit. Stereo integer files can be made faster, and that is on the list.

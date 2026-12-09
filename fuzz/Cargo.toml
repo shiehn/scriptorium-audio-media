@@ -1,0 +1,23 @@
+[package]
+name = "scriptorium-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+scriptorium-codec = { path = "../crates/scriptorium-codec" }
+
+# A workspace of its own, so that nightly Rust and libFuzzer stay out of the normal build.
+[workspace]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
