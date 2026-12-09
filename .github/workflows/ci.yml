@@ -23,7 +23,7 @@ jobs:
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
       - run: cd "$RUNNER_TEMP" && cargo install --locked cargo-deny@0.22.2
       - run: cargo deny check
-      - run: RUSTFLAGS="--cfg loom" cargo test -p scriptorium-store -p scriptorium-stream --lib --release --locked loom
+      - run: RUSTFLAGS="--cfg loom" cargo test -p scriptorium-store -p scriptorium-stream -p scriptorium-record --lib --release --locked loom
   test:
     strategy:
       fail-fast: false

@@ -281,6 +281,12 @@ impl WavStream {
         self.spec.header(self.frames, true)
     }
 
+    /// The header for a file of `frames` frames, whatever has been encoded. For a program that encodes and writes at
+    /// different times, or repairs a file.
+    pub fn header_for(&self, frames: u64) -> WavHeader {
+        self.spec.header(frames.min(MAX_FRAMES), true)
+    }
+
     /// Encodes a block into the start of `out` and returns its length in
     /// bytes: frames times [`bytes_per_frame`](Self::bytes_per_frame).
     ///

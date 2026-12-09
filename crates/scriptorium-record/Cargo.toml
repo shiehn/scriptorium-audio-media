@@ -1,0 +1,49 @@
+[package]
+name = "scriptorium-record"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "A crash-safe audio recorder: what you played is on the disk."
+
+[features]
+default = ["fs"]
+# The real disk, `Disk`. Without it the crate contains no unsafe code.
+fs = ["dep:libc", "dep:windows-sys"]
+
+[dependencies]
+scriptorium-codec = { path = "../scriptorium-codec" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[[example]]
+name = "tone"
+required-features = ["fs"]
+
+[[example]]
+name = "speed"
+required-features = ["fs"]
+
+[[test]]
+name = "kill"
+required-features = ["fs"]
+
+[[test]]
+name = "alloc"
+required-features = ["fs"]

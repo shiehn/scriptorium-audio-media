@@ -2,12 +2,12 @@
 
 # Scriptorium
 
-**Audio files in and out, long files played from disk, and a shared store for sounds in memory.**
+**Audio files in and out: crash-safe recording, long files played from disk, and a shared store for sounds in memory.**
 
 Scriptorium is part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio
 applications and DAWs.
 
-**Status: early. Reading WAV and AIFF, writing WAV, the sample store and streaming work. Everything else is planned.** It is not on crates.io, and the interface may change.
+**Status: early. Reading WAV and AIFF, writing WAV, recording, streaming and the sample store work.** It is not on crates.io, and the interface may change.
 
 **Documentation:** [signalsandsorcery.com/components/scriptorium-audio-media](https://signalsandsorcery.com/components/scriptorium-audio-media/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -154,6 +154,67 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 A stream of one second in stereo at 48 kHz takes 768 kB. A plug-in should call `collect()` until it returns 0 before it unloads.
 
+## Record without losing a take
+
+`scriptorium-record` writes takes to disk. **What you played is on the disk, and you are told if something went wrong.**
+
+```sh
+cargo add scriptorium-record --git https://github.com/shiehn/scriptorium-audio-media
+```
+
+```rust,no_run
+use scriptorium_record::{Disk, Origin, Step, TakeOptions, recover, start};
+use std::{f32::consts::TAU, path::Path, thread::sleep, time::Duration};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A real app makes this once, at random, and keeps it in unsynced settings.
+    let origin = Origin(*b"readme-example-1");
+    for found in recover(&Disk, Path::new("."), origin)? {
+        println!("From an earlier run: {found:?}");
+    }
+
+    let options = TakeOptions::new(".", "take", origin, 1, 48_000);
+    let (mut tap, mut writer) = start(Disk, &options)?;
+
+    // In an app, this part is in the audio callback.
+    tap.stop_after(48_000);
+    for start in (0..48_000).step_by(480) {
+        let block: [f32; 480] =
+            std::array::from_fn(|i| 0.5 * (TAU * 440.0 * (start + i) as f32 / 48_000.0).sin());
+        let _ = tap.push(&[block]);
+    }
+
+    // And this part is on a thread of its own.
+    loop {
+        match writer.poll() {
+            Step::Finished(report) => {
+                println!("{report:#?}");
+                report.acknowledge(&Disk)?;
+                return Ok(());
+            }
+            Step::Unfinished(error) => return Err(error.into()),
+            Step::Idle => sleep(Duration::from_millis(50)),
+            Step::Busy | Step::Stopping(_) => {}
+        }
+    }
+}
+```
+
+- **A crash or a power cut** loses at most about a second, while the disk keeps up. The unfinished file plays as it is, and
+  `recover` finishes it the next time the app starts.
+- **A full disk** stops the take by itself and leaves a good file. You are told how much was recorded.
+- **Lost input** becomes silence of the same length at the right place, so the rest of the take stays in time. The report lists
+  each gap.
+- **Nothing is replaced.** If `take.wav` exists, the take becomes `take (2).wav`.
+- **The audio thread only hands over samples.** Use one writer thread per disk.
+
+**Tested** with a simulated disk that stops at every single operation and keeps any mix of what had not been flushed, a full
+disk at every byte, and real recorder processes killed mid-take. Killed after about 6.3 seconds, a real recording held 6.0
+seconds, every sample correct. The system calls for macOS and Windows have only been compiled, not run.
+
+**On a hard disk,** a flush takes about 30 ms. Eight takes at the default setting then keep it busy almost all the time, so set
+`at_risk` to 3 seconds there. On a solid-state disk or a recent Mac, the default is fine.
+
 ## What it reads
 
 | File | Samples |
@@ -191,7 +252,7 @@ In the sample store, cloning and dropping a handle takes 12 ns, and getting a st
 
 ## Planned
 
-Crash-safe recording to files. No dates yet.
+Recording input from a device directly, with Aethergate.
 
 ## The Signals & Sorcery components
 
@@ -208,7 +269,7 @@ replaced by another crate or by your own code.
 | [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/shiehn/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters | Planned |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/shiehn/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph | Planned |
 | [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, such as gain, pan, meters, a compressor and a limiter | Early: those five work |
-| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Early: WAV and AIFF files, streaming and a sample store |
+| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Early: WAV and AIFF files, recording, streaming and a sample store |
 | [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/shiehn/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store | Planned |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/shiehn/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches | Planned |
 | [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/shiehn/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol | Planned |

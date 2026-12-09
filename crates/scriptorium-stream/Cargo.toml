@@ -17,6 +17,8 @@ fs = []
 scriptorium-codec = { path = "../scriptorium-codec" }
 
 [dev-dependencies]
+# The README's recording example is compiled with this crate's doctests.
+scriptorium-record = { path = "../scriptorium-record" }
 # For the README's examples.
 scriptorium-store = { path = "../scriptorium-store" }
 
