@@ -8,10 +8,39 @@ pub const MAX_CHANNELS: usize = 8;
 /// Highest sample rate, in Hz. The lowest is 1.
 pub const MAX_RATE: f64 = 1_536_000.0;
 
+/// Memory for a sound's samples that the app provides, for example memory it
+/// has locked so that it is never paged out.
+///
+/// The store drops it where it frees the sound: in a `Store` method or in
+/// [`Store::collect`](crate::Store::collect), never on the audio thread, since
+/// a [`Handle`](crate::Handle) dropped there only returns the sound to its
+/// store.
+pub trait Storage: Send + Sync + 'static {
+    /// All samples, planar: all of channel 0, then channel 1, and so on. Must
+    /// return the same slice every time.
+    fn samples(&self) -> &[f32];
+}
+
+/// Where the samples live.
+enum Data {
+    Owned(Vec<f32>),
+    Provided(Box<dyn Storage>),
+}
+
+impl Data {
+    #[inline]
+    fn samples(&self) -> &[f32] {
+        match self {
+            Data::Owned(v) => v,
+            Data::Provided(s) => s.samples(),
+        }
+    }
+}
+
 /// Decoded planar audio that never changes.
 pub struct Sound {
     /// Exactly `channels * frames` samples.
-    samples: Vec<f32>,
+    samples: Data,
     channels: usize,
     frames: usize,
     rate: f64,
@@ -20,7 +49,7 @@ pub struct Sound {
 /// What a handle without a lease would read. No caller can see one, but this
 /// leaves `Handle::deref` without a panic path.
 pub(crate) static EMPTY: Sound = Sound {
-    samples: Vec::new(),
+    samples: Data::Owned(Vec::new()),
     channels: 1,
     frames: 0,
     rate: 1.0,
@@ -52,9 +81,30 @@ impl Sound {
         samples.shrink_to_fit();
         let frames = samples.len() / channels;
         Ok(Self {
-            samples,
+            samples: Data::Owned(samples),
             channels,
             frames,
+            rate,
+        })
+    }
+
+    /// Uses samples in memory the app provides, without copying them. The
+    /// storage is dropped where the store frees the sound, or here if the
+    /// sound is refused.
+    pub fn from_storage(
+        storage: impl Storage,
+        channels: usize,
+        rate: f64,
+    ) -> Result<Self, SoundError> {
+        check(channels, rate)?;
+        let len = storage.samples().len();
+        if !len.is_multiple_of(channels) {
+            return Err(SoundError::UnequalLengths);
+        }
+        Ok(Self {
+            samples: Data::Provided(Box::new(storage)),
+            channels,
+            frames: len / channels,
             rate,
         })
     }
@@ -80,7 +130,7 @@ impl Sound {
             return None;
         }
         let start = index.checked_mul(self.frames)?;
-        self.samples.get(start..)?.get(..self.frames)
+        self.samples.samples().get(start..)?.get(..self.frames)
     }
 
     /// Number of channels, 1 to 8.
@@ -103,7 +153,7 @@ impl Sound {
 
     /// Bytes of sample data, as counted towards the limit.
     pub fn bytes(&self) -> u64 {
-        size_of_val(self.samples.as_slice()) as u64
+        size_of_val(self.samples.samples()) as u64
     }
 }
 

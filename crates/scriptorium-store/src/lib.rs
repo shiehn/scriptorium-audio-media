@@ -51,5 +51,5 @@ mod table;
 pub use error::{FileError, InsertError, LoadError, NoRoom, SoundError};
 pub use handle::Handle;
 pub use orphans::collect_orphans;
-pub use sound::{MAX_CHANNELS, MAX_RATE, Sound};
+pub use sound::{MAX_CHANNELS, MAX_RATE, Sound, Storage};
 pub use store::{Inserted, Stats, Store};
