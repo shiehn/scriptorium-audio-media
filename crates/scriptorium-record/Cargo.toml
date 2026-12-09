@@ -33,11 +33,11 @@ missing_docs = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [[example]]
-name = "tone"
+name = "record_tone"
 required-features = ["fs"]
 
 [[example]]
-name = "speed"
+name = "record_speed"
 required-features = ["fs"]
 
 [[test]]

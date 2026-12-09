@@ -1,6 +1,6 @@
 //! Measures the tap, and several takes at once.
 //!
-//! `cargo run --release --example speed -- <folder on the disk to measure> [takes, 8] [seconds at risk, 1]`
+//! `cargo run --release --example record_speed -- <folder on the disk to measure> [takes, 8] [seconds at risk, 1]`
 use scriptorium_record::{Disk, Ended, Origin, Step, TakeOptions, start};
 use std::{error::Error, hint::black_box, path::PathBuf, time::Duration, time::Instant};
 
