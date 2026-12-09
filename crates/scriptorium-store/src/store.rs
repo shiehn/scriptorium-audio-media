@@ -30,6 +30,8 @@ use crate::{FileError, Handle, InsertError, LoadError, NoRoom, Sound, collect_or
 /// while the store is locked, so they must not call the store.
 pub struct Store<K> {
     state: Mutex<State<K>>,
+    /// Only `collect` frees sample data ([`Store::with_deferred_free`]).
+    deferred: bool,
 }
 
 struct State<K> {
@@ -40,19 +42,38 @@ struct State<K> {
     table: Table,
     limit: Option<u64>,
     dropped: u64,
+    /// With deferred freeing: bodies waiting for `collect`, and their sample
+    /// bytes, which still count towards the limit.
+    pending: Bodies,
+    pending_bytes: u64,
 }
 
-/// Things to drop after unlocking. Declare it before the guard.
-struct Trash<K> {
+/// Things to drop after unlocking. Declare it before the guard. With
+/// deferred freeing, its bodies go onto the store's pending list instead.
+struct Trash<'a, K> {
     bodies: Bodies,
     keys: Vec<K>,
+    defer_to: Option<&'a Mutex<State<K>>>,
 }
 
-impl<K> Trash<K> {
-    fn new() -> Self {
+impl<'a, K> Trash<'a, K> {
+    fn new(store: &'a Store<K>) -> Self {
         Self {
             bodies: Bodies::new(),
             keys: Vec::new(),
+            defer_to: store.deferred.then_some(&store.state),
+        }
+    }
+}
+
+impl<K> Drop for Trash<'_, K> {
+    fn drop(&mut self) {
+        if let Some(state) = self.defer_to
+            && !self.bodies.is_empty()
+        {
+            let mut state = lock(state);
+            state.pending_bytes += self.bodies.iter().map(|b| b.sound.bytes()).sum::<u64>();
+            state.pending.append(&mut self.bodies);
         }
     }
 }
@@ -77,27 +98,27 @@ impl<K: Eq + Hash> State<K> {
 
     /// Drops unused sounds until `needed` more bytes fit. Drops nothing if
     /// even dropping all of them would not be enough.
-    fn make_room(&mut self, needed: u64, trash: &mut Trash<K>) -> Result<(), NoRoom> {
+    fn make_room(&mut self, needed: u64, trash: &mut Trash<'_, K>) -> Result<(), NoRoom> {
         if needed == 0 {
             return Ok(());
         }
         let limit = self.limit.unwrap_or(u64::MAX);
-        let free = limit.saturating_sub(self.table.fixed());
+        let free = limit.saturating_sub(self.table.fixed() + self.pending_bytes);
         // `u64::MAX` stands for a size that overflows, so it never fits.
         if needed > free || needed == u64::MAX {
             return Err(NoRoom { needed, free });
         }
-        if self.shrink(limit - needed, trash) {
+        if self.shrink(limit - needed - self.pending_bytes, trash) {
             return Ok(());
         }
         // Some unused sounds were caught in the middle of a last drop.
-        let free = limit.saturating_sub(self.table.total());
+        let free = limit.saturating_sub(self.table.total() + self.pending_bytes);
         Err(NoRoom { needed, free })
     }
 
     /// Drops unused sounds, oldest first, until at most `target` bytes are
     /// used. Returns whether it got there.
-    fn shrink(&mut self, target: u64, trash: &mut Trash<K>) -> bool {
+    fn shrink(&mut self, target: u64, trash: &mut Trash<'_, K>) -> bool {
         let mut slot = self.table.first_unused();
         while self.table.total() > target {
             if slot == NIL {
@@ -127,8 +148,10 @@ impl<K> Store<K> {
     }
 
     /// Locks, after taking in returns and gathering what can be freed.
-    fn enter(&self, trash: &mut Trash<K>) -> MutexGuard<'_, State<K>> {
-        collect_orphans();
+    fn enter(&self, trash: &mut Trash<'_, K>) -> MutexGuard<'_, State<K>> {
+        if !self.deferred {
+            collect_orphans();
+        }
         let mut state = self.lock();
         state.table.collect_into(&mut trash.bodies);
         state
@@ -139,7 +162,7 @@ impl<K: Eq + Hash + Clone> Store<K> {
     /// Stores a sound, swapping `reserved` bytes for its real size under one
     /// lock so that nobody else can take the room in between.
     fn place(&self, key: K, sound: Sound, reserved: &mut u64) -> Result<Inserted, InsertError> {
-        let mut trash = Trash::new();
+        let mut trash = Trash::new(self);
         let spare = key.clone();
         let mut guard = self.enter(&mut trash);
         let state = &mut *guard;
@@ -165,7 +188,7 @@ impl<K: Eq + Hash + Clone> Store<K> {
     fn begin<'a, E>(&'a self, key: &'a K) -> Result<Begin<'a, K>, LoadError<E>> {
         loop {
             let flight = {
-                let mut trash = Trash::new();
+                let mut trash = Trash::new(self);
                 let mut state = self.enter(&mut trash);
                 if let Some(handle) = state.lookup(key) {
                     return Ok(Begin::Ready(handle));
@@ -214,7 +237,7 @@ struct Ticket<'a, K: Eq + Hash + Clone> {
 
 impl<K: Eq + Hash + Clone> Ticket<'_, K> {
     fn reserve(&mut self, needed: u64) -> Result<(), NoRoom> {
-        let mut trash = Trash::new();
+        let mut trash = Trash::new(self.store);
         let mut state = self.store.enter(&mut trash);
         match state.make_room(needed, &mut trash) {
             Ok(()) => {
@@ -263,6 +286,24 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
     /// An empty store. `limit` is in bytes of sample data; `None` is no limit.
     pub fn new(limit: Option<u64>) -> Self {
         collect_orphans();
+        Self::make(limit, false)
+    }
+
+    /// An empty store whose methods never free sample data: only
+    /// [`collect`](Self::collect) does. Call `collect` on the thread where
+    /// memory should be freed, for example a loading thread, and every
+    /// sound's memory (see [`Storage`](crate::Storage)) is freed there.
+    ///
+    /// Forgotten sounds wait in memory until then and still count towards the
+    /// limit, so a sound dropped to make room for another is freed only at the
+    /// next `collect`: until then, memory use may exceed the limit. Dropping
+    /// the store frees what nobody holds where it is dropped.
+    /// Orphans of other dropped stores are freed only by `collect` here.
+    pub fn with_deferred_free(limit: Option<u64>) -> Self {
+        Self::make(limit, true)
+    }
+
+    fn make(limit: Option<u64>, deferred: bool) -> Self {
         Self {
             state: Mutex::new(State {
                 map: HashMap::new(),
@@ -271,7 +312,10 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
                 table: Table::new(),
                 limit,
                 dropped: 0,
+                pending: Bodies::new(),
+                pending_bytes: 0,
             }),
+            deferred,
         }
     }
 
@@ -369,7 +413,7 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let mut trash = Trash::new();
+        let mut trash = Trash::new(self);
         let mut guard = self.enter(&mut trash);
         let state = &mut *guard;
         let Some((stored, slot)) = state.map.remove_entry(key) else {
@@ -390,7 +434,7 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let mut trash = Trash::new();
+        let mut trash = Trash::new(self);
         let mut state = self.enter(&mut trash);
         let slot = state.slot(key);
         if let Some(slot) = slot {
@@ -406,7 +450,7 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let mut trash = Trash::new();
+        let mut trash = Trash::new(self);
         let mut state = self.enter(&mut trash);
         let slot = state.slot(key);
         if let Some(slot) = slot {
@@ -420,10 +464,13 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
     /// Held and pinned sounds stay, even if they exceed the new limit. Until
     /// they fit, storing any sound that is not empty fails.
     pub fn set_limit(&self, limit: Option<u64>) {
-        let mut trash = Trash::new();
+        let mut trash = Trash::new(self);
         let mut state = self.enter(&mut trash);
         state.limit = limit;
-        state.shrink(limit.unwrap_or(u64::MAX), &mut trash);
+        let target = limit
+            .unwrap_or(u64::MAX)
+            .saturating_sub(state.pending_bytes);
+        state.shrink(target, &mut trash);
     }
 
     /// Frees forgotten sounds that nobody holds, and orphans of dropped
@@ -433,17 +480,22 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> Store<K> {
     /// [`get`](Self::get) should call this now and then.
     pub fn collect(&self) -> u64 {
         let orphans = collect_orphans();
-        let mut bodies = Bodies::new();
-        self.lock().table.collect_into(&mut bodies);
+        let bodies = {
+            let mut state = self.lock();
+            let mut bodies = mem::take(&mut state.pending);
+            state.pending_bytes = 0;
+            state.table.collect_into(&mut bodies);
+            bodies
+        };
         orphans + free(bodies)
     }
 
     /// Current figures.
     pub fn stats(&self) -> Stats {
-        let mut trash = Trash::new();
+        let mut trash = Trash::new(self);
         let state = self.enter(&mut trash);
         Stats {
-            bytes_used: state.table.total(),
+            bytes_used: state.table.total() + state.pending_bytes,
             limit: state.limit,
             sounds: state.map.len(),
             dropped: state.dropped,
