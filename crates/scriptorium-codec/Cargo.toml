@@ -1,0 +1,9 @@
+[package]
+name = "scriptorium-codec"
+description = "WAV, RF64 and AIFF decoding: bytes in, f32 samples out, with no dependencies and no unsafe code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
