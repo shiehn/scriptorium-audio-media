@@ -2,7 +2,7 @@
 
 Scriptorium is pre-1.0: a minor release may change the public API. Each such change is listed here.
 
-## Unreleased
+## 0.2.0
 
 ### Added
 

@@ -5,25 +5,25 @@ version = 4
 [[package]]
 name = "scriptorium-codec"
 version = "0.1.0"
+source = "git+https://github.com/shiehn/scriptorium-audio-media.git?rev=d5ab0851467688fe9e4795d381585a92f0d0ab64#d5ab0851467688fe9e4795d381585a92f0d0ab64"
 
 [[package]]
 name = "scriptorium-codec"
-version = "0.1.0"
-source = "git+https://github.com/shiehn/scriptorium-audio-media.git?rev=d5ab0851467688fe9e4795d381585a92f0d0ab64#d5ab0851467688fe9e4795d381585a92f0d0ab64"
+version = "0.2.0"
 
 [[package]]
 name = "scriptorium-stream"
 version = "0.1.0"
+source = "git+https://github.com/shiehn/scriptorium-audio-media.git?rev=d5ab0851467688fe9e4795d381585a92f0d0ab64#d5ab0851467688fe9e4795d381585a92f0d0ab64"
 dependencies = [
  "scriptorium-codec 0.1.0",
 ]
 
 [[package]]
 name = "scriptorium-stream"
-version = "0.1.0"
-source = "git+https://github.com/shiehn/scriptorium-audio-media.git?rev=d5ab0851467688fe9e4795d381585a92f0d0ab64#d5ab0851467688fe9e4795d381585a92f0d0ab64"
+version = "0.2.0"
 dependencies = [
- "scriptorium-codec 0.1.0 (git+https://github.com/shiehn/scriptorium-audio-media.git?rev=d5ab0851467688fe9e4795d381585a92f0d0ab64)",
+ "scriptorium-codec 0.2.0",
 ]
 
 [[package]]
@@ -31,5 +31,5 @@ name = "scriptorium-stream-twin"
 version = "0.0.0"
 dependencies = [
  "scriptorium-stream 0.1.0",
- "scriptorium-stream 0.1.0 (git+https://github.com/shiehn/scriptorium-audio-media.git?rev=d5ab0851467688fe9e4795d381585a92f0d0ab64)",
+ "scriptorium-stream 0.2.0",
 ]
