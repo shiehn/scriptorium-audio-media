@@ -165,6 +165,10 @@ pub struct Reader {
     faulted: bool,
     /// Per-frame decisions: this block played a late frame.
     block_late: bool,
+    /// The last block was a normal per-block block (not a tail's), and its own
+    /// view showed frames loaded past its end. Cleared at the start of every
+    /// `read`. See `block_state`.
+    steady: bool,
 }
 
 impl Reader {
@@ -204,6 +208,7 @@ impl Reader {
             holding: false,
             faulted: false,
             block_late: false,
+            steady: false,
         }
     }
 
@@ -237,6 +242,7 @@ impl Reader {
             };
         }
         let before = self.t;
+        self.steady = false;
         if self.play.lanes == Lanes::One {
             self.poll_request();
         }
@@ -254,7 +260,34 @@ impl Reader {
         }
         Block {
             played,
-            state: self.state(),
+            state: self.block_state(),
+        }
+    }
+
+    /// The state after a block: `state()`, without its second look at the
+    /// lane when the block's own view already decides it.
+    ///
+    /// With `steady`, `state_block` on that view is `Playing` for a `Full` or
+    /// `In` envelope: there is no tail (a tail block never sets `steady`); the
+    /// clock is before the end (`have` stops at the end, and frames remain past
+    /// the block); and it is not `Failed` (that needs nothing loaded at the
+    /// clock). A fault the feeder marks after that view is seen by the next
+    /// block, as it would be had it come just after this `read`.
+    ///
+    /// `steady` is also implied by a `Full` or `In` envelope after a normal
+    /// block (the envelope fades out before any stop), so a mutant without it
+    /// survives the tests. It stays as the local proof, not relying on the
+    /// envelope's rule.
+    fn block_state(&self) -> State {
+        let playing = matches!(self.env, Env::Full | Env::In { .. });
+        if self.steady && playing {
+            // The unit tests (the random model among them) run one thread, so
+            // nothing changes between the two answers there.
+            #[cfg(all(test, not(loom)))]
+            assert_eq!(self.state(), State::Playing, "the steady shortcut");
+            State::Playing
+        } else {
+            self.state()
         }
     }
 
@@ -509,6 +542,7 @@ impl Reader {
         }
         self.counters.faded_frames += faded;
         self.t = t + m as u64;
+        self.steady = view.have > m as u64;
         self.fresh = false;
         self.sounded |= heard > 0;
         heard

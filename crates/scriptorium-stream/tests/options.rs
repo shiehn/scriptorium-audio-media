@@ -833,3 +833,24 @@ fn fault_at_clock_loads_nothing_from_its_time_on() {
     assert_eq!(reader.counters().faults, 0, "retry forgot the fault");
     assert!(reader.counters().late_blocks > 0);
 }
+
+#[test]
+fn each_block_reports_the_state_a_fresh_look_would() {
+    // The state a block returns equals `state()` right after it, through a
+    // fade-out that ends at a fault and the silence after it. (The reader
+    // skips its second look at the lane on steady blocks.)
+    let (mut reader, mut feeder) =
+        stream(Ramp::failing(16, 40, Fault::Read), config(app())).unwrap();
+    for _ in 0..8 {
+        let _ = feeder.fill();
+    }
+    let mut out = [0.0; 8];
+    let mut states = Vec::new();
+    for _ in 0..7 {
+        let block = reader.read(&mut [&mut out[..]]);
+        assert_eq!(block.state, reader.state(), "after {states:?}");
+        states.push(block.state);
+    }
+    assert_eq!(&states[..4], &[State::Playing; 4]);
+    assert_eq!(states[6], State::Failed(Fault::Read), "{states:?}");
+}

@@ -775,7 +775,9 @@ impl<S: Frames> Feeder<S> {
         let next = lane.next();
         let end = lane.len.min(self.limit(lane, next));
         let want = end.saturating_sub(next).min(self.step as u64);
-        (want, (lane.clock + self.cap).saturating_sub(next))
+        // P1: the feeder writes only below the reported clock plus a lane.
+        let room = (lane.clock + self.cap).saturating_sub(next);
+        (want, room + u64::from(mutant(Mutant::RoomPastClock)))
     }
 
     fn has_work(&self, lane: usize) -> bool {

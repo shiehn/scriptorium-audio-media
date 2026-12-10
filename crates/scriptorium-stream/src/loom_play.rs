@@ -749,3 +749,87 @@ fn one_lane_catches_a_request_adopted_twice() {
 fn one_lane_catches_a_torn_request() {
     catches(request, Mutant::NoFences, ONE_LANE_BOUND);
 }
+
+// ---------- P1: the feeder's room ends at the reported clock plus a lane ----------
+
+/// A file longer than a lane, so the feeder is held back by the room alone.
+struct LongRamp;
+
+impl Frames for LongRamp {
+    fn info(&self) -> Info {
+        Info {
+            frames: 4 * CAP as u64,
+            ..info()
+        }
+    }
+
+    fn preferred(&self) -> usize {
+        2
+    }
+
+    fn read(&mut self, frame: u64, outs: &mut [&mut [f32]]) -> Result<(), StreamError> {
+        Ramp.read(frame, outs)
+    }
+}
+
+/// **Before the spawns:** four fills load a whole lane (frames 0 to 7) and the
+/// reader plays frame 0, so the reported clock is 1 and the room is 1 frame,
+/// less than a step.
+///
+/// **The race:** the reader plays frames 1 and 2 while the feeder fills once.
+/// The feeder may write frames 8 and 9 (indices 0 and 1) only after the
+/// reader has reported a clock past frame 1. With one frame too much room
+/// (`RoomPastClock`) it writes index 1 while the reader may be copying frame
+/// 1 from it, which loom reports as a data race.
+fn room(yield_after: bool) {
+    let shared = Arc::new(Shared::one(1, CAP));
+    let words = Words {
+        plan: Place::default(),
+        ..Words::default()
+    };
+    shared.report.store(&words.pack());
+    let long = LongRamp.info();
+    let play = one_lane(Switch::Cut);
+    let mut reader = Reader::new(Arc::clone(&shared), long, FULL, FadeCurve::Linear, words);
+    reader.set_play(play);
+    let mut feeder = Feeder::new(shared, LongRamp, long, FULL, words);
+    feeder.set_play(play);
+    let mut problems = Vec::new();
+    for _ in 0..4 {
+        if let Err(e) = feeder.fill() {
+            problems.push(format!("fill failed on the main thread: {e}"));
+        }
+    }
+    read_checked(&mut reader, &mut problems);
+
+    let r = thread::spawn(move || {
+        let mut problems = problems;
+        for _ in 0..2 {
+            read_checked(&mut reader, &mut problems);
+        }
+        (reader, problems)
+    });
+    let f = thread::spawn(move || {
+        let failed = feeder.fill().err().map(|e| format!("fill failed: {e}"));
+        (feeder, failed)
+    });
+    if yield_after {
+        thread::yield_now();
+    }
+    let (reader, mut problems) = r.join().unwrap();
+    let (feeder, failed) = f.join().unwrap();
+    problems.extend(failed);
+    drop(reader);
+    drop(feeder);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn the_feeder_writes_only_where_the_reader_has_passed() {
+    holds(room, FAULT_BOUND);
+}
+
+#[test]
+fn the_feeder_writing_one_frame_too_far_is_a_data_race() {
+    catches(room, Mutant::RoomPastClock, FAULT_BOUND);
+}

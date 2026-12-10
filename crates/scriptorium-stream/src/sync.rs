@@ -36,6 +36,9 @@ pub(crate) enum Mutant {
     FaultTimeLate,
     /// The reader adopts the feeder's request again at every block.
     RequestTwice,
+    /// The feeder's room reaches one frame past the reported clock plus a
+    /// lane, so it may write the sample the reader is reading (P1 broken).
+    RoomPastClock,
 }
 
 /// The mutant under test.
