@@ -24,6 +24,47 @@ jobs:
       - run: cd "$RUNNER_TEMP" && cargo install --locked cargo-deny@0.22.2
       - run: cargo deny check
       - run: RUSTFLAGS="--cfg loom" cargo test -p scriptorium-store -p scriptorium-stream -p scriptorium-record --lib --release --locked loom
+      # scriptorium-stream's one `unsafe` module is ring.rs (the plain-ring ADR).
+      - name: one unsafe module in scriptorium-stream
+        run: |
+          test "$(grep -rl 'allow(unsafe_code)' crates/scriptorium-stream/src)" = crates/scriptorium-stream/src/ring.rs
+          test "$(grep -c 'allow(unsafe_code)' crates/scriptorium-stream/src/ring.rs)" = 1
+          grep -q '^#!\[deny(unsafe_code)\]' crates/scriptorium-stream/src/lib.rs
+      - run: cargo fmt --manifest-path tools/stream-twin/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path tools/stream-twin/Cargo.toml --all-targets --locked -- -D warnings
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MIRI_TOOLCHAIN: nightly-2026-12-01
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src
+      - run: cargo +"$MIRI_TOOLCHAIN" miri setup
+      - run: cargo +"$MIRI_TOOLCHAIN" miri test -p scriptorium-stream --lib --locked ring
+      - run: MIRIFLAGS="-Zmiri-many-seeds=0..8" cargo +"$MIRI_TOOLCHAIN" miri test -p scriptorium-stream --test threads --locked
+  twin:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: TWIN_CASES=5000 cargo test --release --locked --manifest-path tools/stream-twin/Cargo.toml -- --nocapture
+  render-guard:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: tools/render-guard/guard.sh macos-15
   test:
     strategy:
       fail-fast: false
@@ -41,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [wasm32-unknown-unknown, aarch64-linux-android, aarch64-apple-ios]
+        target: [wasm32-unknown-unknown, aarch64-linux-android, armv7-linux-androideabi, aarch64-apple-ios]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

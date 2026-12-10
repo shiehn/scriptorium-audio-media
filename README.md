@@ -153,7 +153,11 @@ fn main() -> Result<(), Box<dyn Error>> {
   instead of crossfading, keep one ring instead of two (half the memory), and stop at a fault reported at an exact frame.
   `Fade` sets the fade's length and curve. The defaults are the behaviour above.
 - **In a web page,** `Pieces` takes bytes as they arrive from the network.
-- **No unsafe code.** Checked with loom and Miri, and against a simple model with random seeks, loops and late data.
+- **One small `unsafe` module.** Samples are plain `f32`, so a block is one copy. The publish protocol keeps the
+  audio thread and the loading thread on different samples; `ring.rs`, the only module allowed `unsafe`, states the
+  rule it relies on. Loom checks it sample by sample (any access it cannot order fails), Miri checks the copies, and
+  a twin plays thousands of random cases bit for bit against the earlier atomic storage. Also checked against a
+  simple model with random seeks, loops and late data.
 
 A stream of one second in stereo at 48 kHz takes 768 kB. A plug-in should call `collect()` until it returns 0 before it unloads.
 
