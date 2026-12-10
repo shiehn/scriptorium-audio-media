@@ -1,0 +1,17 @@
+# The twin: this repo's scriptorium-stream against 0.1 (git rev d5ab085, the
+# last release with atomic sample storage), pinned exactly. A workspace of its
+# own, so the main workspace's lock never holds two scriptorium-streams and
+# `-p scriptorium-stream` stays unambiguous there.
+#
+#   cargo test --release --manifest-path tools/stream-twin/Cargo.toml
+[package]
+name = "scriptorium-stream-twin"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+scriptorium-stream = { path = "../../crates/scriptorium-stream", default-features = false }
+scriptorium-stream-v01 = { package = "scriptorium-stream", git = "https://github.com/shiehn/scriptorium-audio-media.git", rev = "d5ab0851467688fe9e4795d381585a92f0d0ab64", default-features = false }
