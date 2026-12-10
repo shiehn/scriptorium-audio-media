@@ -251,19 +251,23 @@ mod tests {
         assert_eq!(back.map(f32::to_bits), odd.map(f32::to_bits));
     }
 
+    // The panic tests need unwinding: wasm32 aborts on a panic, which would stop the whole test program there.
     #[test]
+    #[cfg(not(target_family = "wasm"))]
     #[should_panic(expected = "a ring run past its row")]
     fn a_run_past_its_row_panics() {
         ring(2, 8).write_run(0, 6, &[0.0; 3]);
     }
 
     #[test]
+    #[cfg(not(target_family = "wasm"))]
     #[should_panic(expected = "a ring run past its row")]
     fn a_row_past_the_memory_panics() {
         ring(2, 8).get(2, 0);
     }
 
     #[test]
+    #[cfg(not(target_family = "wasm"))]
     fn empty_memory_has_no_rows() {
         assert!(std::panic::catch_unwind(|| ring(0, 8).get(0, 0)).is_err());
     }
