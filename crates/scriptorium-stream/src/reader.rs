@@ -8,6 +8,7 @@
 use crate::envelope::{self, Env, Run};
 use crate::fade;
 use crate::place::{Loop, LoopError, OutOfRange, Place, check_loop, clip};
+use crate::ring::prefetch_value;
 use crate::shared::{CLOCK, Card, Kind, Lane, NO_FRAME, NONE, Shared, Words, kind, unpack_request};
 use crate::source::{Fault, Info};
 use crate::sync::{Arc, Mutant, Ordering, mutant};
@@ -953,6 +954,46 @@ impl Reader {
     /// end, whether the frames were heard or not.
     pub fn clock(&self) -> u64 {
         self.t
+    }
+
+    /// A cache hint: prepare the memory the next `read` of up to `frames`
+    /// frames will touch first.
+    ///
+    /// It hints, read-only, the lines of the stream's shared state, and on
+    /// each channel the ring samples that a `read` of `frames` frames would
+    /// copy first: from the clock's slot in the lane the reader is on, up to
+    /// `frames` samples or the end of the ring's row (no wrap-around). A mixer
+    /// that renders many readers in one callback calls it on the next reader
+    /// while it renders the current one, so that the next reader's memory is
+    /// in the cache when its turn comes.
+    ///
+    /// It is only a hint. It changes nothing in the reader or the stream and
+    /// reads nothing back: every later `read` returns the same samples,
+    /// [`Block`] and [`Counters`] whether it was called, any number of times,
+    /// or never. It does not allocate, lock, make a system call, panic or
+    /// wait, and its work is bounded by `frames`, clamped to a lane.
+    ///
+    /// * x86_64: `_mm_prefetch` with `_MM_HINT_T0`, one per 64-byte line.
+    /// * aarch64: `prfm pldl1keep`, one per 64-byte line, by inline assembly,
+    ///   as stable Rust has no prefetch intrinsic there.
+    /// * Every other target, wasm32 among them: nothing.
+    #[cfg(not(mutant_prefetch_advances))]
+    pub fn prefetch(&self, frames: usize) {
+        self.hint(frames);
+    }
+
+    /// A test-only mutant of `prefetch`: it moves the clock on by one frame,
+    /// which `tests/prefetch.rs` must catch.
+    #[cfg(mutant_prefetch_advances)]
+    pub fn prefetch(&mut self, frames: usize) {
+        self.t = (self.t + 1).min(self.len);
+        self.hint(frames);
+    }
+
+    /// The hints of `prefetch`: the shared state, then the lane's first samples.
+    fn hint(&self, frames: usize) {
+        prefetch_value(&*self.shared);
+        self.shared.lanes[self.lane].prefetch(self.info.channels, self.t, frames);
     }
 
     /// The options the stream was made with.

@@ -2,6 +2,23 @@
 
 Scriptorium is pre-1.0: a minor release may change the public API. Each such change is listed here.
 
+## 0.3.0
+
+### Added
+
+- `scriptorium-stream`: `Reader::prefetch(frames)`, a cache hint for a mixer that renders many readers in one
+  callback. Called on the next reader while the current one renders, it asks for that reader's shared state, and the
+  first ring samples of its next `read` of `frames` frames, to be brought into the cache. Measured with 256 mono
+  readers at 48 kHz in 128-frame blocks on Windows x86_64, it cut the callback's p99 by about 12 % and its median by
+  about 27 %, with the output unchanged.
+  - It is only a hint: it changes no state and reads nothing back, so reads are bit-identical whether it is called,
+    any number of times, or not.
+  - It is realtime-safe: no allocation, lock, system call or panic, and work bounded by `frames`, clamped to a lane.
+  - x86_64: `_mm_prefetch` with `_MM_HINT_T0` per 64-byte line. aarch64: `prfm pldl1keep` per line, by inline
+    assembly. wasm32 and every other target: nothing.
+  - Its `unsafe` lives in `ring.rs`, still the crate's one module with `unsafe` code.
+- `scriptorium-stream`: the example `prefetch_bench`, which reports the cost of one `prefetch(128)`.
+
 ## 0.2.0
 
 ### Added

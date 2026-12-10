@@ -146,6 +146,19 @@ impl Lane {
         self.ring.get(channel, index)
     }
 
+    /// Reader: a cache hint for the samples that a read of up to `n` frames
+    /// from plan time `time` copies first, on each of the first `channels`
+    /// rows, up to the end of each row. Reads nothing back and changes nothing.
+    pub fn prefetch(&self, channels: usize, time: u64, n: usize) {
+        if self.cap == 0 || n == 0 {
+            return; // no samples to hint (the empty second lane)
+        }
+        let index = self.index(time);
+        for channel in 0..channels {
+            self.ring.prefetch(channel, index, n);
+        }
+    }
+
     /// Feeder: the frames from file frame `frame` on are bad. With `NO_FRAME`,
     /// everything from `written` on is.
     ///

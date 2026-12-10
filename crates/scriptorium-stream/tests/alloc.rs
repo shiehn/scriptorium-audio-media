@@ -93,3 +93,37 @@ fn the_reader_never_touches_the_heap() {
         }
     }
 }
+
+/// `prefetch` is a hint on the realtime thread: it never touches the heap, with
+/// any frame count, in any state, with two lanes or one.
+#[test]
+fn prefetch_never_touches_the_heap() {
+    let plays = [
+        Play::default(),
+        Play::default()
+            .decide(Decide::PerBlock)
+            .switch(Switch::Cut)
+            .lanes(Lanes::One),
+    ];
+    for play in plays {
+        let config = Config {
+            play,
+            ..Config::default()
+        };
+        let (mut reader, mut feeder) = stream(Quiet, config).unwrap();
+        for round in 0..100 {
+            let (n, ()) = calls(|| {
+                for frames in [0, 1, 37, 128, 4096, usize::MAX] {
+                    reader.prefetch(frames);
+                }
+            });
+            assert_eq!(n, 0, "round {round}");
+            let (mut a, mut b) = ([0.0f32; 37], [0.0f32; 37]);
+            reader.read(&mut [&mut a[..], &mut b[..]]);
+            if round == 50 {
+                assert!(reader.seek(Place::default()).is_ok());
+            }
+            let _ = feeder.fill().unwrap();
+        }
+    }
+}

@@ -26,7 +26,10 @@ scriptorium-store = { path = "../scriptorium-store" }
 loom = "0.7.3"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+# `mutant_prefetch_advances`: a test-only mutant that makes `Reader::prefetch`
+# advance the clock. `tests/prefetch.rs` must fail when built with
+# `RUSTFLAGS="--cfg mutant_prefetch_advances"`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(mutant_prefetch_advances)'] }
 
 [[example]]
 name = "feed_many"

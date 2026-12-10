@@ -17,6 +17,13 @@
 //! of one sample are ordered by happens-before. Under `loom` each sample is a
 //! `loom::cell::UnsafeCell`, so the models report any two accesses to a sample
 //! that this order does not separate.
+//!
+//! The reader may also ask for a run of samples, or a shared value, to be
+//! brought into the cache (`prefetch`). A prefetch is a hint, not an access:
+//! it reads nothing back, never writes, never faults, and so takes no part in
+//! the protocol. Its addresses still lie inside the allocation they hint.
+//! Only x86_64 and aarch64 issue an instruction; elsewhere, and under `loom`,
+//! a hint does nothing.
 #![allow(unsafe_code)]
 
 use std::cell::UnsafeCell;
@@ -81,6 +88,73 @@ unsafe impl RingMemory for Box<[SampleCell]> {
         <[SampleCell]>::len(self)
     }
 }
+
+/// Bytes per cache line, as the hints assume.
+const LINE: usize = 64;
+
+/// Reader: a cache hint for the bytes of the value behind `value`, one per
+/// line. Reads nothing back.
+pub(crate) fn prefetch_value<T>(value: &T) {
+    hint_lines(std::ptr::from_ref(value).cast::<u8>(), size_of::<T>());
+}
+
+/// A cache hint for each line of the `bytes` bytes from `first`, one per
+/// line. Every address hinted lies in `[first, first + bytes)`, so inside the
+/// allocation that the caller's range lies in. At most `bytes / LINE + 1`
+/// hints.
+fn hint_lines(first: *const u8, bytes: usize) {
+    let mut i = 0;
+    while i < bytes {
+        hint(first.wrapping_add(i));
+        // On to the first byte of the next line.
+        i += LINE - first.addr().wrapping_add(i) % LINE;
+    }
+}
+
+/// x86_64: `prefetcht0`, into every level of the cache. SSE is part of every
+/// x86_64 target. `unused_unsafe` is allowed in case a Rust version declares
+/// the intrinsic safe to call.
+#[cfg(all(target_arch = "x86_64", not(all(loom, test))))]
+#[inline]
+#[allow(unused_unsafe)]
+fn hint(p: *const u8) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    // SAFETY: `hint_lines` passes only addresses inside one live allocation:
+    // a ring's sample memory, within the row being hinted (`Ring::prefetch`),
+    // or the bytes of a value behind a reference (`prefetch_value`). And a
+    // prefetch is a hint, not an access: it never faults, even on a bad
+    // address, never writes memory, and reads nothing back into the program,
+    // so it races with no access the protocol orders.
+    unsafe {
+        _mm_prefetch::<_MM_HINT_T0>(p.cast::<i8>());
+    }
+}
+
+/// aarch64: `prfm pldl1keep`, by stable inline assembly, as stable Rust has
+/// no prefetch intrinsic there.
+#[cfg(all(target_arch = "aarch64", not(all(loom, test))))]
+#[inline]
+fn hint(p: *const u8) {
+    // SAFETY: the address lies inside one live allocation, as for the x86_64
+    // hint. `prfm` is a hint: it never faults, even on a bad address, and
+    // writes neither memory, registers nor flags, and uses no stack, as the
+    // options state.
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+}
+
+/// Every other target (wasm32 among them), and `loom` models: no hint.
+#[cfg(any(
+    all(loom, test),
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+#[inline]
+fn hint(_: *const u8) {}
 
 /// A lane's samples: `rows` rows of `cap`, one row per channel.
 #[cfg(not(all(loom, test)))]
@@ -162,6 +236,25 @@ impl Ring {
         // SAFETY: as for `read_run`, for one sample.
         unsafe { self.base.as_ptr().add(at).read() }
     }
+
+    /// Reader: a cache hint for up to `n` samples of row `channel` from slot
+    /// `index`, clamped to the end of the row. Out of range it does nothing:
+    /// unlike a run, a hint never panics.
+    pub fn prefetch(&self, channel: usize, index: usize, n: usize) {
+        if channel >= self.rows || index >= self.cap {
+            return;
+        }
+        let n = n.min(self.cap - index);
+        // `channel * cap + index + n <= rows * cap <= memory.len()`, so every
+        // hinted byte lies in the ring's allocation. `wrapping_add` forms the
+        // address safely: it is hinted, never dereferenced.
+        let first = self
+            .base
+            .as_ptr()
+            .cast_const()
+            .wrapping_add(channel * self.cap + index);
+        hint_lines(first.cast::<u8>(), n * size_of::<f32>());
+    }
 }
 
 /// Under `loom`: the same ring, with a `loom` cell per sample, so that the
@@ -222,6 +315,11 @@ impl Ring {
         // SAFETY: as for `write_run`.
         self.cells[at].with(|p| unsafe { p.read() })
     }
+
+    /// Under `loom`, a hint does nothing.
+    pub fn prefetch(&self, channel: usize, index: usize, n: usize) {
+        let _ = (channel, index, n);
+    }
 }
 
 #[cfg(all(test, not(loom)))]
@@ -270,5 +368,28 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     fn empty_memory_has_no_rows() {
         assert!(std::panic::catch_unwind(|| ring(0, 8).get(0, 0)).is_err());
+    }
+
+    #[test]
+    fn hints_change_nothing_and_never_panic() {
+        let r = ring(2, 8);
+        r.write_run(1, 0, &[0.5; 8]);
+        let odd = [
+            (0, 0, 8),
+            (1, 7, usize::MAX),
+            (2, 0, 1),
+            (0, 8, 1),
+            (0, 3, 0),
+        ];
+        for (channel, index, n) in odd {
+            r.prefetch(channel, index, n);
+        }
+        ring(0, 8).prefetch(0, 0, 1);
+        prefetch_value(&r);
+        let mut out = [0.0; 8];
+        r.read_run(1, 0, &mut out);
+        assert_eq!(out, [0.5; 8]);
+        r.read_run(0, 0, &mut out);
+        assert_eq!(out, [0.0; 8]);
     }
 }
