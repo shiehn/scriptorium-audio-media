@@ -266,6 +266,9 @@ fn catches(model: fn(bool), mutant: Mutant, bound: usize) {
         set_mutant(Some(mutant));
         let result = panic::catch_unwind(AssertUnwindSafe(|| run(model, yield_after, bound)));
         set_mutant(None);
+        // A mutant caught as a data race stops mid-execution; nothing of it
+        // may reach the next model.
+        crate::graves::GRAVES.forget_all();
         caught[i] = result.is_err();
     }
     assert!(

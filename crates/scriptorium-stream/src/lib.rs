@@ -21,10 +21,14 @@
 //! It then offers the same lane back. A seek from the feeder becomes a request
 //! that the reader adopts at its next block.
 //!
-//! Samples are `f32` bits in `AtomicU32` slots. The feeder writes slots first
-//! and then publishes `written`. The reader reads only below `written`, and
-//! below a fault.
-#![forbid(unsafe_code)]
+//! Samples are plain `f32` in the lane memory ([`RingMemory`]). The feeder
+//! writes samples first and then publishes `written`. The reader reads only
+//! below `written`, and below a fault, and the feeder writes only where the
+//! reader's reported clock has passed. That keeps the two sides on different
+//! samples, in an order the atomics fix; `ring.rs`, the crate's one module with
+//! `unsafe` code, states the rule its copies rely on, and the `loom` models
+//! check it sample by sample.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod envelope;
@@ -37,6 +41,7 @@ mod graves;
 mod pieces;
 mod place;
 mod reader;
+mod ring;
 mod schedule;
 mod shared;
 mod source;
@@ -56,11 +61,12 @@ pub use fs::FsSource;
 pub use pieces::{OutOfOrder, Pieces};
 pub use place::{Loop, LoopError, OutOfRange, Place};
 pub use reader::{Block, Counters, Reader, Seek, State};
+pub use ring::{RingMemory, SampleCell};
 pub use schedule::{Again, Need, Next, next_up};
 pub use source::{Fault, Frames, Info, StreamError};
 
 use shared::{Lane, Shared, Words};
-use sync::{Arc, AtomicU32};
+use sync::Arc;
 
 /// Compiles the README's examples.
 #[cfg(all(doctest, feature = "fs"))]
@@ -221,32 +227,14 @@ pub enum Lanes {
     One,
 }
 
-/// Memory for a stream's lanes that the app provides, for example memory it
-/// has locked so that it is never paged out. Samples are kept as `f32` bits.
-///
-/// It is dropped with the stream's shared part: where the second half is
-/// dropped, or in [`collect`] if the reader went last. Never on the audio
-/// thread, as long as the reader is not the last half dropped there.
-pub trait RingMemory: Send + Sync + 'static {
-    /// At least as many slots as [`stream_in`] asked for. Must return the same
-    /// slice every time.
-    fn slots(&self) -> &[AtomicU32];
-}
-
-impl RingMemory for Box<[AtomicU32]> {
-    fn slots(&self) -> &[AtomicU32] {
-        self
-    }
-}
-
 /// Makes a stream. Allocates the lanes, but reads nothing yet.
 ///
 /// For an exact start, call [`Feeder::fill`] until [`Reader::is_ready`]. With
 /// per-block decisions, call it until [`Reader::is_ready_for`] holds for the
 /// first block's size.
 pub fn stream<S: Frames>(source: S, config: Config) -> Result<(Reader, Feeder<S>), StreamError> {
-    stream_in(source, config, |slots| -> Box<[AtomicU32]> {
-        (0..slots).map(|_| AtomicU32::new(0)).collect()
+    stream_in(source, config, |samples| -> Box<[SampleCell]> {
+        (0..samples).map(|_| SampleCell::default()).collect()
     })
 }
 
@@ -290,7 +278,7 @@ pub fn stream_in<S: Frames, M: RingMemory>(
     let slots = info.channels * cap;
     let mut lane = || {
         let m = memory(slots);
-        if m.slots().len() < slots {
+        if m.len() < slots {
             return Err(StreamError::Invalid("the ring memory is too small"));
         }
         Ok(Lane::with_memory(Box::new(m), cap))

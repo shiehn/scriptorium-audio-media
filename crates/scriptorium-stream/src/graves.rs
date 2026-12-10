@@ -33,6 +33,14 @@ impl<T> Graveyard<T> {
         }
     }
 
+    /// Leaks every entry. Only for the loom models: an execution that loom
+    /// stops with a panic (a data race it found) can leave its objects here,
+    /// and they must not reach the next execution's sweep.
+    #[cfg(all(loom, test))]
+    pub fn forget_all(&self) {
+        self.lock().drain(..).for_each(std::mem::forget);
+    }
+
     /// Gives up the feeder's reference.
     pub fn part(&self, arc: Arc<T>) {
         if mutant(Mutant::DropInstead) {

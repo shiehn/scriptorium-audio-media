@@ -15,11 +15,10 @@
 
 use scriptorium_stream::{
     Again, Config, Counters, Decide, Fade, FadeCurve, Fault, Feeder, Frames, Info, Lanes, Loop,
-    LoopError, OutOfRange, Place, Play, Reader, Seek, State, StreamError, Switch, stream,
-    stream_in,
+    LoopError, OutOfRange, Place, Play, Reader, SampleCell, Seek, State, StreamError, Switch,
+    stream, stream_in,
 };
 use std::ops::Range;
-use std::sync::atomic::AtomicU32;
 
 const RATE: f64 = 1_000.0;
 const FRAMES: u64 = 1_000;
@@ -218,8 +217,8 @@ fn stream_in_asks_for_one_lane_of_memory_with_one_lane() {
         let made = stream_in(Ramp::new(1), config(play), |slots| {
             calls.push(slots);
             (0..slots)
-                .map(|_| AtomicU32::new(0))
-                .collect::<Box<[AtomicU32]>>()
+                .map(|_| SampleCell::default())
+                .collect::<Box<[SampleCell]>>()
         });
         assert!(made.is_ok());
         assert_eq!(calls, want, "{play:?}");

@@ -5,12 +5,12 @@ pub(crate) use std::sync::atomic::Ordering;
 #[cfg(all(loom, test))]
 pub(crate) use loom::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, fence},
+    atomic::{AtomicBool, AtomicU64, fence},
 };
 #[cfg(not(all(loom, test)))]
 pub(crate) use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, fence},
+    atomic::{AtomicBool, AtomicU64, fence},
 };
 
 /// Deliberate mistakes that the loom models must catch.

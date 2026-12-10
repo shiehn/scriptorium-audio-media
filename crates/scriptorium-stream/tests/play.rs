@@ -494,16 +494,22 @@ fn a_fade_out_of_range_is_refused() {
 /// is too small, and drops it with the stream, not before.
 #[test]
 fn the_lanes_can_live_in_memory_the_app_provides() {
+    use std::ptr::NonNull;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Mine {
-        slots: Box<[AtomicU32]>,
+        cells: Box<[SampleCell]>,
         drops: Arc<AtomicUsize>,
     }
-    impl RingMemory for Mine {
-        fn slots(&self) -> &[AtomicU32] {
-            &self.slots
+    // SAFETY: the region is the boxed cells', which keep their address and
+    // stay valid until `Mine` drops, and nothing else can reach them.
+    unsafe impl RingMemory for Mine {
+        fn region(&self) -> NonNull<f32> {
+            self.cells.region()
+        }
+        fn len(&self) -> usize {
+            RingMemory::len(&self.cells)
         }
     }
     impl Drop for Mine {
@@ -523,7 +529,7 @@ fn the_lanes_can_live_in_memory_the_app_provides() {
     let (mut reader, mut feeder) = stream_in(ramp(1000, 16), config, move |n| {
         a.store(n, Ordering::SeqCst);
         Mine {
-            slots: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            cells: (0..n).map(|_| SampleCell::default()).collect(),
             drops: Arc::clone(&d),
         }
     })
@@ -544,8 +550,8 @@ fn the_lanes_can_live_in_memory_the_app_provides() {
         "both lanes, with the stream"
     );
 
-    let small = stream_in(ramp(1000, 16), config, |n| -> Box<[AtomicU32]> {
-        (0..n - 1).map(|_| AtomicU32::new(0)).collect()
+    let small = stream_in(ramp(1000, 16), config, |n| -> Box<[SampleCell]> {
+        (0..n - 1).map(|_| SampleCell::default()).collect()
     });
-    assert!(small.is_err(), "memory one slot short is refused");
+    assert!(small.is_err(), "memory one sample short is refused");
 }

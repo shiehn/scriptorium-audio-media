@@ -21,13 +21,26 @@ fn explore(mutant: Option<Mutant>, yields: bool, model: fn() -> bool) -> (usize,
     YIELD.store(yields, SeqCst);
     let counts = StdArc::new((StdUsize::new(0), StdUsize::new(0)));
     let inner = StdArc::clone(&counts);
-    loom::model(move || {
-        let bad = model();
-        inner.0.fetch_add(1, SeqCst);
-        inner.1.fetch_add(usize::from(bad), SeqCst);
-    });
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loom::model(move || {
+            let bad = model();
+            inner.0.fetch_add(1, SeqCst);
+            inner.1.fetch_add(usize::from(bad), SeqCst);
+        })
+    }));
     *ACTIVE.lock().unwrap() = None;
-    (counts.0.load(SeqCst), counts.1.load(SeqCst))
+    crate::graves::GRAVES.forget_all();
+    match run {
+        Ok(()) => (counts.0.load(SeqCst), counts.1.load(SeqCst)),
+        // Loom stops a model on a data race (two accesses to a ring sample
+        // that the protocol does not order). A mutant may be caught that way;
+        // the real code never may.
+        Err(race) if mutant.is_some() => {
+            drop(race);
+            (counts.0.load(SeqCst), 1)
+        }
+        Err(race) => std::panic::resume_unwind(race),
+    }
 }
 
 /// Loom 0.7 can miss orderings when one thread reads an atomic and another
@@ -108,7 +121,9 @@ fn a_snapshot_is_whole() {
     check(Mutant::NoFences, snapshot);
 }
 
-/// Samples below `written` must be there.
+/// Samples below `written` must be there. The reader reads only below
+/// `written` (P2): reading a sample the feeder may still write is a data race,
+/// which loom reports.
 fn samples() -> bool {
     let lane = Arc::new(Lane::new(1, 2));
     let l = Arc::clone(&lane);
@@ -122,9 +137,8 @@ fn samples() -> bool {
         let mut bad = false;
         for _ in 0..2 {
             let written = lane.written();
-            let got = [lane.get(0, 0), lane.get(0, 1)];
-            bad |= written >= 1 && got[0] != 1.0;
-            bad |= written >= 2 && got[1] != 2.0;
+            bad |= written >= 1 && lane.get(0, 0) != 1.0;
+            bad |= written >= 2 && lane.get(0, 1) != 2.0;
         }
         bad
     });

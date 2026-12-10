@@ -1,8 +1,8 @@
 //! Everything the two halves share. All of it is atomics.
 
-use crate::RingMemory;
 use crate::place::{Loop, Place};
-use crate::sync::{AtomicBool, AtomicU32, AtomicU64, Mutant, Ordering, fence, mutant};
+use crate::ring::{Ring, RingMemory, SampleCell};
+use crate::sync::{AtomicBool, AtomicU64, Mutant, Ordering, fence, mutant};
 use Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 pub(crate) struct Shared {
@@ -64,7 +64,7 @@ pub(crate) const NO_FRAME: u64 = u64::MAX;
 /// A ring of samples, indexed by plan time. Only the feeder writes it.
 pub(crate) struct Lane {
     cap: usize,
-    slots: Box<dyn RingMemory>,
+    ring: Ring,
     written: AtomicU64,
     /// A fault code, or 0. The fault lies at `fault_frame` or at `fault_time`,
     /// whichever comes first, or at time `written` if both are `NO_FRAME`.
@@ -81,16 +81,16 @@ pub(crate) struct Lane {
 impl Lane {
     #[cfg(all(loom, test))]
     pub fn new(channels: usize, cap: usize) -> Self {
-        let slots: Box<[AtomicU32]> = (0..channels * cap).map(|_| AtomicU32::new(0)).collect();
-        Self::with_memory(Box::new(slots), cap)
+        let cells: Box<[SampleCell]> = (0..channels * cap).map(|_| SampleCell::default()).collect();
+        Self::with_memory(Box::new(cells), cap)
     }
 
     /// A lane over memory the app provides, which holds at least
-    /// `channels * cap` slots.
-    pub fn with_memory(slots: Box<dyn RingMemory>, cap: usize) -> Self {
+    /// `channels * cap` samples.
+    pub fn with_memory(memory: Box<dyn RingMemory>, cap: usize) -> Self {
         Self {
             cap,
-            slots,
+            ring: Ring::new(memory, cap),
             written: AtomicU64::new(0),
             fault: AtomicU64::new(0),
             fault_frame: AtomicU64::new(NO_FRAME),
@@ -99,10 +99,10 @@ impl Lane {
         }
     }
 
-    /// The unused second lane of a stream with one lane. It holds no slots,
+    /// The unused second lane of a stream with one lane. It holds no samples,
     /// and nothing may index it.
     pub fn empty() -> Self {
-        Self::with_memory(Box::new(Box::<[AtomicU32]>::default()), 0)
+        Self::with_memory(Box::new(Box::<[SampleCell]>::default()), 0)
     }
 
     pub fn cap(&self) -> usize {
@@ -113,16 +113,12 @@ impl Lane {
         (time % self.cap as u64) as usize
     }
 
-    fn row(&self, channel: usize) -> &[AtomicU32] {
-        &self.slots.slots()[channel * self.cap..][..self.cap]
-    }
-
     /// Feeder: writes samples from `time` on. They count once published.
     pub fn write(&self, channel: usize, time: u64, samples: &[f32]) {
-        let (head, tail) = self.row(channel).split_at(self.index(time));
-        for (slot, s) in tail.iter().chain(head).zip(samples) {
-            slot.store(s.to_bits(), Relaxed);
-        }
+        let index = self.index(time);
+        let (first, second) = samples.split_at((self.cap - index).min(samples.len()));
+        self.ring.write_run(channel, index, first);
+        self.ring.write_run(channel, 0, second);
     }
 
     /// Feeder: publishes every sample before `time`.
@@ -141,18 +137,13 @@ impl Lane {
 
     /// Reader: copies samples from slot `index` on, at most one lane length.
     pub fn read(&self, channel: usize, index: usize, out: &mut [f32]) {
-        let (head, tail) = self.row(channel).split_at(index);
-        let (first, second) = out.split_at_mut(tail.len().min(out.len()));
-        for (o, slot) in first.iter_mut().zip(tail) {
-            *o = f32::from_bits(slot.load(Relaxed));
-        }
-        for (o, slot) in second.iter_mut().zip(head) {
-            *o = f32::from_bits(slot.load(Relaxed));
-        }
+        let (first, second) = out.split_at_mut((self.cap - index).min(out.len()));
+        self.ring.read_run(channel, index, first);
+        self.ring.read_run(channel, 0, second);
     }
 
     pub fn get(&self, channel: usize, index: usize) -> f32 {
-        f32::from_bits(self.row(channel)[index].load(Relaxed))
+        self.ring.get(channel, index)
     }
 
     /// Feeder: the frames from file frame `frame` on are bad. With `NO_FRAME`,
