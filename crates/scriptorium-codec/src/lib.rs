@@ -10,6 +10,7 @@
 use std::fmt;
 use std::io::ErrorKind;
 
+pub mod qoa;
 mod wav_write;
 pub use wav_write::{EncodeError, SampleFormat, WavHeader, WavStream, encode_wav};
 
