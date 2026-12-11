@@ -9,3 +9,6 @@ publish.workspace = true
 description = "Format-agnostic remote byte-range scheduler and two-tier (L1 RAM hot-head + L2 persistent) block cache for multi-stem and interactive audio streaming."
 
 [dependencies]
+
+[dev-dependencies]
+scriptorium-codec = { path = "../scriptorium-codec" }

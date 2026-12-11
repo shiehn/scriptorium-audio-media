@@ -140,6 +140,9 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 [[package]]
 name = "scriptorium-cache"
 version = "0.3.0"
+dependencies = [
+ "scriptorium-codec",
+]
 
 [[package]]
 name = "scriptorium-codec"

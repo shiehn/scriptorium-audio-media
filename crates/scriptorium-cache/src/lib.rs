@@ -361,4 +361,109 @@ mod tests {
         assert_eq!(reqs[0].offset, 10 * 4096);
         assert_eq!(reqs[0].len, 2 * 4096);
     }
+
+    #[test]
+    fn stream_8_stem_qoa_through_block_cache_l1_l2_and_decode() {
+        use std::time::Instant;
+        use scriptorium_codec::qoa::{decode_qoa, encode_qoa};
+
+        let rate = 48_000u32;
+        let frames = 20_480usize; // 4 QOA frames
+        let freqs = [55.0f32, 110.0, 220.0, 330.0, 440.0, 554.37, 659.25, 880.0];
+        let stems: Vec<Vec<f32>> = freqs
+            .iter()
+            .map(|&f| {
+                (0..frames)
+                    .map(|i| 0.55 * (i as f32 * f / rate as f32 * core::f32::consts::TAU).sin())
+                    .collect()
+            })
+            .collect();
+        let stem_refs: Vec<&[f32]> = stems.iter().map(Vec::as_slice).collect();
+        let encoded = encode_qoa(&stem_refs, rate).unwrap();
+
+        let chunk_bytes = 4096usize;
+        let num_chunks = encoded.len().div_ceil(chunk_bytes) as u32;
+        let res = ResourceId(77);
+
+        // 1. Cold stream pass: miss -> coalesced RangeRequest -> ingest -> decode
+        let t_cold = Instant::now();
+        let mut store = MemoryChunkStore::default();
+        let mut cache = BlockCache::new(chunk_bytes, 256 * 1024, store).unwrap();
+        for idx in 0..num_chunks {
+            assert!(
+                cache
+                    .get_or_queue(
+                        ChunkKey {
+                            resource: res,
+                            chunk_index: idx,
+                        },
+                        FetchPriority::Critical
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let reqs = cache.drain_coalesced_requests(8);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].offset, 0);
+
+        for idx in 0..num_chunks {
+            let start = (idx as usize) * chunk_bytes;
+            let end = (start + chunk_bytes).min(encoded.len());
+            cache
+                .ingest_chunk(
+                    ChunkKey {
+                        resource: res,
+                        chunk_index: idx,
+                    },
+                    encoded[start..end].to_vec(),
+                )
+                .unwrap();
+        }
+        assert_eq!(cache.stats().misses, u64::from(num_chunks));
+
+        // 2. Warm L1 read + QOA decode
+        let t_l1 = Instant::now();
+        let mut assembled_l1 = Vec::with_capacity(encoded.len());
+        for idx in 0..num_chunks {
+            let slice = cache
+                .get_or_queue(
+                    ChunkKey {
+                        resource: res,
+                        chunk_index: idx,
+                    },
+                    FetchPriority::Critical,
+                )
+                .unwrap()
+                .expect("L1 hit");
+            assembled_l1.extend_from_slice(slice);
+        }
+        let decoded_l1 = decode_qoa(&assembled_l1).unwrap();
+        let _l1_elapsed = t_l1.elapsed();
+        let _cold_elapsed = t_cold.elapsed();
+        assert_eq!(cache.stats().l1_hits, u64::from(num_chunks));
+        assert_eq!(decoded_l1.frames, frames);
+
+        // 3. L2 persistent read (fresh L1 cache over populated MemoryChunkStore)
+        store = cache.store;
+        let mut cache_l2 = BlockCache::new(chunk_bytes, 256 * 1024, store).unwrap();
+        let mut assembled_l2 = Vec::with_capacity(encoded.len());
+        for idx in 0..num_chunks {
+            let slice = cache_l2
+                .get_or_queue(
+                    ChunkKey {
+                        resource: res,
+                        chunk_index: idx,
+                    },
+                    FetchPriority::Critical,
+                )
+                .unwrap()
+                .expect("L2 hit");
+            assembled_l2.extend_from_slice(slice);
+        }
+        let decoded_l2 = decode_qoa(&assembled_l2).unwrap();
+        assert_eq!(cache_l2.stats().l2_hits, u64::from(num_chunks));
+        assert_eq!(cache_l2.stats().misses, 0);
+        assert_eq!(decoded_l2.channels, decoded_l1.channels);
+    }
 }
