@@ -125,8 +125,8 @@ fn clamp_i16(v: i32) -> i32 {
 
 #[inline]
 fn div_round(v: i32, scalefactor: i32) -> i32 {
-    let recip = RECIPROCAL_TAB[scalefactor as usize];
-    let n = (v * recip + (1 << 15)) >> 16;
+    let recip = i64::from(RECIPROCAL_TAB[scalefactor as usize]);
+    let n = ((i64::from(v) * recip + (1 << 15)) >> 16) as i32;
     n + i32::from(v > 0) - i32::from(v < 0) - i32::from(n > 0) + i32::from(n < 0)
 }
 
@@ -383,5 +383,64 @@ mod tests {
         // Frame 1 starts at sample 5120
         let off = frame_byte_offset(2, 5_120).unwrap();
         assert_eq!(&encoded[off..off + 1], &[2]); // channel count in frame 1 header
+    }
+
+    #[test]
+    fn multistem_8_channel_qoa_fixture_compression_and_seek() {
+        let rate = 48_000u32;
+        let frames_per_stem = QOA_FRAME_LEN * 4; // 20,480 samples (~0.43s x 8 stems)
+        let freqs = [55.0f32, 110.0, 220.0, 330.0, 440.0, 554.37, 659.25, 880.0];
+        let stems: Vec<Vec<f32>> = freqs
+            .iter()
+            .enumerate()
+            .map(|(ch, &f)| {
+                (0..frames_per_stem)
+                    .map(|i| {
+                        let t = i as f32 / rate as f32;
+                        let env = if ch == 1 {
+                            // Kick-like transient with 1ms attack + exponential decay every 4096 samples
+                            let pos = (i % 4096) as f32;
+                            0.65 * (1.0 - (-pos / 48.0).exp()) * (-pos / 600.0).exp()
+                        } else {
+                            0.55
+                        };
+                        env * (t * f * core::f32::consts::TAU).sin()
+                    })
+                    .collect()
+            })
+            .collect();
+        let stem_refs: Vec<&[f32]> = stems.iter().map(Vec::as_slice).collect();
+
+        let encoded = encode_qoa(&stem_refs, rate).unwrap();
+        let pcm_16bit_bytes = frames_per_stem * 8 * 2; // 327,680 bytes
+        // ~3.2 bits/sample (~5x smaller than 16-bit PCM)
+        assert!(
+            encoded.len() < pcm_16bit_bytes / 4,
+            "expected >4x compression, got {} vs {}",
+            encoded.len(),
+            pcm_16bit_bytes
+        );
+
+        let decoded = decode_qoa(&encoded).unwrap();
+        assert_eq!(decoded.header.channels, 8);
+        assert_eq!(decoded.header.sample_rate, rate);
+        assert_eq!(decoded.frames, frames_per_stem);
+
+        for (ch, orig) in stems.iter().enumerate() {
+            let mut sum_sq = 0.0f64;
+            let mut max_err = 0.0f32;
+            for (&a, &b) in orig.iter().zip(&decoded.channels[ch]) {
+                let d = (a - b).abs();
+                max_err = max_err.max(d);
+                sum_sq += f64::from(d) * f64::from(d);
+            }
+            let rms_err = (sum_sq / orig.len() as f64).sqrt();
+            assert!(max_err < 0.05, "stem {ch} max error {max_err}");
+            assert!(rms_err < 0.01, "stem {ch} rms error {rms_err}");
+        }
+
+        // O(1) seek offset to frame 2 (sample 10,240)
+        let off = frame_byte_offset(8, (QOA_FRAME_LEN * 2) as u32).unwrap();
+        assert_eq!(encoded[off], 8);
     }
 }
