@@ -443,4 +443,36 @@ mod tests {
         let off = frame_byte_offset(8, (QOA_FRAME_LEN * 2) as u32).unwrap();
         assert_eq!(encoded[off], 8);
     }
+
+    #[test]
+    fn qoa_partial_final_frame_seek_and_signed_extrema_rounding() {
+        let rate = 48_000u32;
+        let total_len = QOA_FRAME_LEN * 3 + 500; // 3 full frames + partial final frame
+        let mut ch0 = vec![0.0f32; total_len];
+        let mut ch1 = vec![0.0f32; total_len];
+        for (i, (s0, s1)) in ch0.iter_mut().zip(ch1.iter_mut()).enumerate() {
+            *s0 = 0.5 * (i as f32 * 330.0 / rate as f32 * core::f32::consts::TAU).sin();
+            *s1 = -0.5 * (i as f32 * 220.0 / rate as f32 * core::f32::consts::TAU).sin();
+        }
+        // Inject signed extrema, out-of-range clamps, signed zero, and NaN in the partial tail
+        ch0[0] = 1.0;
+        ch0[1] = -1.0;
+        ch0[2] = 1.5;
+        ch0[3] = -1.5;
+        ch0[4] = -0.0;
+        ch0[5] = f32::NAN;
+        ch1[total_len - 1] = -1.0;
+
+        let encoded = encode_qoa(&[&ch0, &ch1], rate).unwrap();
+        let decoded = decode_qoa(&encoded).unwrap();
+        assert_eq!(decoded.frames, total_len);
+        assert!(decoded.channels[0].iter().all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0));
+        assert!(decoded.channels[1].iter().all(|s| s.is_finite() && *s >= -1.0 && *s <= 1.0));
+
+        // Seek to final partial frame (frame 3)
+        let partial_off = frame_byte_offset(2, (QOA_FRAME_LEN * 3) as u32).unwrap();
+        assert_eq!(encoded[partial_off], 2);
+        let partial_samples = u16::from_be_bytes([encoded[partial_off + 4], encoded[partial_off + 5]]);
+        assert_eq!(partial_samples, 500);
+    }
 }
